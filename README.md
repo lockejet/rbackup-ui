@@ -217,11 +217,18 @@ rbackup-cli 的终端用户界面（TUI），用于管理和执行多任务 rsyn
 
 一条命令，自动识别系统与架构，从 GitHub Releases 下载预编译包并校验 SHA256：
 
-    # 用户级（无需 sudo）
+    # 用户级（无需 sudo；服务为用户级 systemd 单元）
     curl -fsSL https://github.com/lockejet/rbackup-ui/releases/latest/download/install.sh | bash
 
-    # 系统级（装到 /usr/local/bin，需要 sudo）
+    # 系统级（装到 /usr/local/bin，需要 sudo；服务为系统级单元）
     curl -fsSL https://github.com/lockejet/rbackup-ui/releases/latest/download/install.sh | sudo bash -s -- --system
+
+在 Linux 上，安装完成后会**默认配置并启用 systemd 服务** `rbackup-web.service`
+（只监听 `127.0.0.1:30031`，带 `Restart=on-failure`）；如果 `~/.config/rbackup-ui/` 下还没有
+登录凭据，安装器会自动生成 `web.token` 并**只打印这一次明文**。反向代理场景在安装时加
+`--service-extra-args "--web-trust-proxy"` 即可（令牌/密码/2FA 参数会按凭据文件自动补齐）。
+不需要服务用 `--no-service`；只想 enable 不启动用 `--service-no-start`；
+强制作用域用 `--service-scope user|system`。
 
 常用参数：
 
@@ -234,6 +241,10 @@ rbackup-cli 的终端用户界面（TUI），用于管理和执行多任务 rsyn
 | `--uninstall` | 卸载（保留配置与日志） |
 | `--dry-run` | 只打印将要做什么 |
 | `--require-checksum` | 缺少 SHA256SUMS 时直接失败 |
+| `--service` / `--no-service` | 配置并启用 `rbackup-web` 的 systemd 服务（默认**开启**） |
+| `--service-scope user\|system\|auto` | 单元作用域（默认 `auto`：`--system` → 系统级，否则用户级） |
+| `--service-extra-args ARGS` | 单元里 `rbackup-web` 的额外参数，例如 `"--web-trust-proxy"` |
+| `--service-no-start` | 只 enable 不启动服务 |
 
 安装布局：
 
@@ -245,6 +256,7 @@ rbackup-cli 的终端用户界面（TUI），用于管理和执行多任务 rsyn
 | 配置 | `~/.config/rbackup-ui/config.ini` | 仍按调用 sudo 的那个用户：`~/.config/rbackup-ui/config.ini` |
 | 日志 | `LOG_DIR` 可覆盖；默认 `$XDG_STATE_HOME/rbackup-ui/log`（Windows `%LOCALAPPDATA%\rbackup-ui\Logs`） | 同左 |
 | 样例 / 文档 | `~/.local/share/rbackup-ui/` | `/usr/local/share/rbackup-ui/` |
+| systemd 服务 | `~/.config/systemd/user/rbackup-web.service` | `/etc/systemd/system/rbackup-web.service` |
 
 各路径遵循 XDG 规范：`XDG_CONFIG_HOME`（Windows 为 `%AppData%`）、
 `XDG_STATE_HOME`、`XDG_DATA_HOME` 设置后按设置生效。日志在 Windows 上用
@@ -282,7 +294,8 @@ Windows（MSYS2 / Git Bash）下用户级安装到 `~/.local/bin`；`--system` �
     make uninstall                                          # 在克隆目录里执行
     curl -fsSL .../install.sh | bash -s -- --uninstall       # 预编译安装的
 
-只删除程序文件（含安装清单里记录的所有文件），保留 `~/.config/rbackup-ui/` 下的配置与日志。
+安装器会先**停止、禁用并移除 `rbackup-web.service`**（用户级与系统级都尝试），再删除程序文件
+（含安装清单里记录的所有文件）；`~/.config/rbackup-ui/` 下的配置、凭据与日志会保留。
 
 ### 手动解压（不想用安装器）
 

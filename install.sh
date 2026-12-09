@@ -26,6 +26,16 @@ DO_CONFIG=1
 DO_DRY_RUN=0
 REQUIRE_CHECKSUM=0
 KEEP_PKG=0
+# systemd 常驻服务（默认在安装时配置并启用；--no-service 关闭）
+DO_SERVICE=1
+case "${RBACKUP_SERVICE:-1}" in
+    0|false|no|off) DO_SERVICE=0 ;;
+esac
+SERVICE_SCOPE="${RBACKUP_SERVICE_SCOPE:-auto}"          # auto / user / system
+SERVICE_EXTRA_ARGS="${RBACKUP_SERVICE_EXTRA_ARGS:-}"    # 追加到 ExecStart 的参数
+SERVICE_NO_START=0
+SYSTEMCTL_BIN="${SYSTEMCTL:-systemctl}"                 # 测试时可用 stub 覆盖
+SYSTEMD_SYSTEM_DIR="${RBACKUP_SYSTEMD_DIR:-/etc/systemd/system}"  # 测试可覆盖
 
 # ---------- 输出 ----------
 if [ -t 2 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -66,9 +76,20 @@ rbackup-ui 安装器
   --dry-run           只打印将要做什么
   -h, --help          本帮助
 
+服务（默认安装即配置并启用 systemd 常驻）:
+  --service                配置并启用 rbackup-web.service（默认）
+  --no-service             不配置 systemd
+  --service-scope user|system
+                           单元装到哪个层级（默认 auto：--system → system，否则 user）
+  --service-extra-args ARGS
+                           追加到 ExecStart 的参数，如 "--web-trust-proxy"
+  --service-no-start       只写 unit + enable，不立即启动
+  # 服务默认监听 127.0.0.1:30031；若还没有任何登录凭据，会生成 web.token 并打印一次。
+
 环境变量:
   GH_TOKEN / GITHUB_TOKEN   私有仓库下载用；公开仓库无需
   RBACKUP_REPO              等价于 --repo
+  RBACKUP_SERVICE=0         等价于 --no-service（测试/特殊环境用）
   NO_COLOR                  关闭彩色输出
 EOF
 }
@@ -92,11 +113,23 @@ while [ $# -gt 0 ]; do
         --no-config)         DO_CONFIG=0 ;;
         --uninstall)         DO_UNINSTALL=1 ;;
         --dry-run)           DO_DRY_RUN=1 ;;
+        --service)           DO_SERVICE=1 ;;
+        --no-service)        DO_SERVICE=0 ;;
+        --service-scope)     SERVICE_SCOPE="${2:?--service-scope 需要参数}"; shift ;;
+        --service-scope=*)   SERVICE_SCOPE="${1#*=}" ;;
+        --service-extra-args) SERVICE_EXTRA_ARGS="${2:?--service-extra-args 需要参数}"; shift ;;
+        --service-extra-args=*) SERVICE_EXTRA_ARGS="${1#*=}" ;;
+        --service-no-start)  SERVICE_NO_START=1 ;;
         -h|--help)           usage; exit 0 ;;
         *)                   die "未知参数: $1（用 --help 查看用法）" ;;
     esac
     shift
 done
+
+case "$SERVICE_SCOPE" in
+    auto|user|system) ;;
+    *) die "无效的 --service-scope: $SERVICE_SCOPE（可选 user、system、auto）" ;;
+esac
 
 # ---------- 平台探测 ----------
 case "$(uname -s)" in
@@ -315,8 +348,259 @@ read_installed_version() {
     fi
 }
 
+# ---------- systemd 常驻服务（rbackup-web） ----------
+svc_user() {  # 服务以谁的身份运行：system 级取调用 sudo 的用户，user 级取当前用户
+    if [ "$MODE" = "user" ]; then
+        id -un
+    elif [ -n "${CONFIG_OWNER:-}" ]; then
+        printf '%s' "$CONFIG_OWNER"
+    else
+        id -un
+    fi
+}
+
+svc_home() {  # 当前用户用 $HOME（测试/home 隔离可生效），其他用户查 passwd
+    local u h
+    u="$(svc_user)"
+    if [ "$u" = "$(id -un)" ]; then
+        printf '%s' "$HOME"
+    else
+        h="$(getent passwd "$u" 2>/dev/null | cut -d: -f6 || true)"
+        [ -n "$h" ] || h="$HOME"
+        printf '%s' "$h"
+    fi
+}
+
+svc_group() {
+    local u g
+    u="$(svc_user)"
+    g="$(id -gn "$u" 2>/dev/null || true)"
+    [ -n "$g" ] || g="$(id -gn)"
+    printf '%s' "$g"
+}
+
+resolve_service_scope() {
+    [ "$SERVICE_SCOPE" = "auto" ] || return 0
+    if [ "$MODE" = "system" ]; then SERVICE_SCOPE="system"; else SERVICE_SCOPE="user"; fi
+}
+
+service_unit_dir_for() {  # service_unit_dir_for user|system
+    if [ "$1" = "system" ]; then
+        printf '%s' "$SYSTEMD_SYSTEM_DIR"
+    elif [ -n "${XDG_CONFIG_HOME:-}" ] && [ "$(svc_user)" = "$(id -un)" ]; then
+        printf '%s/systemd/user' "$XDG_CONFIG_HOME"
+    else
+        printf '%s/.config/systemd/user' "$(svc_home)"
+    fi
+}
+
+svc_priv() {  # 需要 root 的服务操作
+    if [ "$(id -u)" -eq 0 ]; then
+        "$@"
+        return $?
+    fi
+    if command -v sudo >/dev/null 2>&1; then
+        sudo "$@"
+        return $?
+    fi
+    return 1
+}
+
+svc_systemctl() {
+    if [ "$SERVICE_SCOPE" = "system" ]; then
+        svc_priv "$SYSTEMCTL_BIN" "$@"
+    else
+        "$SYSTEMCTL_BIN" --user "$@"
+    fi
+}
+
+# 没有现成登录凭据时生成 web.token（只打印一次），否则服务起来也没法登录
+prepare_service_credentials() {
+    [ "$OS" = "linux" ] || return 0
+    if [ -z "$CONFIGDIR" ]; then
+        warn "未能确定服务运行用户的配置目录，跳过凭据准备"
+        return 0
+    fi
+    if [ -f "$CONFIGDIR/web.passwd" ] || [ -f "$CONFIGDIR/web.token" ]; then
+        return 0
+    fi
+    local token=""
+    if command -v openssl >/dev/null 2>&1; then
+        token="$(openssl rand -base64 32 2>/dev/null | tr -d '\n')"
+    elif command -v base64 >/dev/null 2>&1; then
+        token="$(head -c 32 /dev/urandom | base64 | tr -d '\n')"
+    elif command -v python3 >/dev/null 2>&1; then
+        token="$(python3 -c 'import secrets,base64;print(base64.b64encode(secrets.token_bytes(32)).decode())')"
+    fi
+    if [ -z "$token" ]; then
+        warn "无法生成随机 token（缺 openssl/base64/python3），请手动创建 $CONFIGDIR/web.token"
+        return 0
+    fi
+    mkdir -p "$CONFIGDIR"
+    printf '%s\n' "$token" > "$CONFIGDIR/web.token"
+    chmod 600 "$CONFIGDIR/web.token" 2>/dev/null || true
+    if [ -n "${CONFIG_OWNER:-}" ]; then
+        chown "$CONFIG_OWNER" "$CONFIGDIR" "$CONFIGDIR/web.token" 2>/dev/null || true
+    fi
+    ok "已生成 Web 登录 token（只显示这一次）：$token"
+    info "token 文件：$CONFIGDIR/web.token"
+}
+
+service_auth_args() {
+    local args=""
+    [ -n "$CONFIGDIR" ] || { printf '%s' "$args"; return 0; }
+    if [ -f "$CONFIGDIR/web.passwd" ]; then args="$args --web-password-hash-file $CONFIGDIR/web.passwd"; fi
+    if [ -f "$CONFIGDIR/web.totp" ]; then args="$args --web-2fa totp --web-totp-secret-file $CONFIGDIR/web.totp"; fi
+    if [ -f "$CONFIGDIR/web.token" ]; then args="$args --web-token-file $CONFIGDIR/web.token"; fi
+    printf '%s' "$args"
+}
+
+render_service_unit() {
+    local home exec_args
+    home="$(svc_home)"
+    exec_args="--web-addr 127.0.0.1:30031$(service_auth_args)"
+    [ -n "$SERVICE_EXTRA_ARGS" ] && exec_args="$exec_args $SERVICE_EXTRA_ARGS"
+    printf '[Unit]\n'
+    printf 'Description=rbackup-ui Web UI (rbackup-web)\n'
+    printf 'Documentation=https://github.com/%s\n' "$REPO"
+    printf 'After=network-online.target\n'
+    printf 'Wants=network-online.target\n'
+    printf '\n[Service]\n'
+    printf 'Type=simple\n'
+    if [ "$SERVICE_SCOPE" = "system" ]; then
+        printf 'User=%s\n' "$(svc_user)"
+        printf 'Group=%s\n' "$(svc_group)"
+        printf 'Environment=HOME=%s\n' "$home"
+        printf 'WorkingDirectory=%s\n' "$home"
+    else
+        printf 'WorkingDirectory=%s\n' "$home"
+    fi
+    printf 'ExecStart=%s/%s%s %s\n' "$BINDIR" "$WEB_NAME" "$EXE" "$exec_args"
+    printf 'Restart=on-failure\n'
+    printf 'RestartSec=2\n'
+    printf 'TimeoutStopSec=30\n'
+    printf '\n[Install]\n'
+    if [ "$SERVICE_SCOPE" = "system" ]; then
+        printf 'WantedBy=multi-user.target\n'
+    else
+        printf 'WantedBy=default.target\n'
+    fi
+}
+
+install_service() {
+    if [ "$OS" != "linux" ]; then
+        info "非 Linux 系统：跳过 systemd 服务"
+        return 0
+    fi
+    if [ "$DO_SERVICE" -ne 1 ]; then
+        info "systemd 服务：已按 --no-service 跳过"
+        return 0
+    fi
+    resolve_service_scope
+    local unit_dir unit_path tmp_unit
+    unit_dir="$(service_unit_dir_for "$SERVICE_SCOPE")"
+    unit_path="$unit_dir/rbackup-web.service"
+    info "配置 systemd 服务（$SERVICE_SCOPE 级）：$unit_path"
+
+    prepare_service_credentials
+
+    if [ "$SERVICE_SCOPE" = "user" ]; then
+        if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+            XDG_RUNTIME_DIR="/run/user/$(id -u)"
+            export XDG_RUNTIME_DIR
+        fi
+        if [ -S "$XDG_RUNTIME_DIR/bus" ] && [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
+            DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+            export DBUS_SESSION_BUS_ADDRESS
+        fi
+        mkdir -p "$unit_dir"
+    else
+        svc_priv mkdir -p "$unit_dir" || { warn "无法创建 $unit_dir，服务未配置"; return 0; }
+        # 升级兼容：v1 的 rbackup-ui.service 指向已删除的旧二进制，停用并移除
+        if [ -f "$unit_dir/rbackup-ui.service" ]; then
+            svc_priv "$SYSTEMCTL_BIN" disable --now rbackup-ui >/dev/null 2>&1 || true
+            svc_priv rm -f "$unit_dir/rbackup-ui.service" 2>/dev/null || true
+            info "已移除旧的 rbackup-ui.service"
+        fi
+    fi
+
+    if [ -f "$unit_path" ]; then
+        svc_systemctl stop rbackup-web >/dev/null 2>&1 || true
+    fi
+
+    tmp_unit="$(mktemp "${TMPDIR:-/tmp}/rbackup-web.service.XXXXXX")"
+    render_service_unit > "$tmp_unit"
+    if [ "$SERVICE_SCOPE" = "system" ]; then
+        svc_priv cp -f "$tmp_unit" "$unit_path" || { rm -f "$tmp_unit"; warn "写入 $unit_path 失败"; return 0; }
+        svc_priv chmod 0644 "$unit_path" 2>/dev/null || true
+    else
+        cp -f "$tmp_unit" "$unit_path" || { rm -f "$tmp_unit"; warn "写入 $unit_path 失败"; return 0; }
+        chmod 0644 "$unit_path" 2>/dev/null || true
+    fi
+    rm -f "$tmp_unit"
+    ok "unit 已写入：$unit_path"
+
+    if ! svc_systemctl daemon-reload; then
+        warn "systemctl daemon-reload 失败，服务未启用"
+        return 0
+    fi
+    svc_systemctl enable rbackup-web >/dev/null 2>&1 || warn "systemctl enable 失败"
+    if [ "$SERVICE_NO_START" -eq 1 ]; then
+        info "unit 已 enable，但按 --service-no-start 未启动"
+        return 0
+    fi
+    if svc_systemctl restart rbackup-web; then
+        ok "服务已启动：rbackup-web"
+        info "Web UI: http://127.0.0.1:30031（反向代理后请加 --service-extra-args \"--web-trust-proxy\"）"
+    else
+        warn "启动 rbackup-web 失败，查看：journalctl -u rbackup-web -n 50"
+    fi
+    if [ "$SERVICE_SCOPE" = "user" ]; then
+        info "让服务开机自启（无需登录），请执行一次： sudo loginctl enable-linger $(id -un)"
+    else
+        info "查看状态： systemctl status rbackup-web"
+    fi
+}
+
+remove_one_unit() {  # remove_one_unit user|system
+    local sc="$1" p old_scope
+    p="$(service_unit_dir_for "$sc")/rbackup-web.service"
+    [ -e "$p" ] || return 0
+    if [ "$sc" = "system" ] && [ "$(id -u)" -ne 0 ]; then
+        grep -q "ExecStart=$BINDIR/$WEB_NAME" "$p" 2>/dev/null || {
+            info "跳过无关 system unit：$p"
+            return 0
+        }
+    fi
+    old_scope="$SERVICE_SCOPE"
+    SERVICE_SCOPE="$sc"
+    svc_systemctl stop rbackup-web >/dev/null 2>&1 || true
+    svc_systemctl disable rbackup-web >/dev/null 2>&1 || true
+    svc_systemctl daemon-reload >/dev/null 2>&1 || true
+    SERVICE_SCOPE="$old_scope"
+    if [ "$sc" = "system" ]; then
+        svc_priv rm -f "$p" 2>/dev/null || true
+    else
+        rm -f "$p" 2>/dev/null || true
+    fi
+    ok "已移除 unit：$p"
+}
+
+remove_service_units() {
+    [ "$OS" = "linux" ] || return 0
+    if [ "$DO_DRY_RUN" -eq 1 ]; then
+        info "[dry-run] 将移除 systemd 服务 rbackup-web（user/system 两种 unit）"
+        return 0
+    fi
+    info "移除 systemd 服务"
+    remove_one_unit user
+    remove_one_unit system
+}
+
 # ---------- 卸载 ----------
 if [ "$DO_UNINSTALL" -eq 1 ]; then
+    # 先停服务再删文件
+    remove_service_units
     if [ ! -f "$MANIFEST" ] && [ -f "$LEGACY_MANIFEST_V1" ]; then
         warn "未找到新布局清单，检测到 v1 清单，按旧清单卸载"
         MANIFEST="$LEGACY_MANIFEST_V1"
@@ -480,6 +764,12 @@ if [ "$DO_DRY_RUN" -eq 1 ]; then
             info "[dry-run]   配置骨架：跳过（系统级安装无法确定目标用户，将打印手工指引）"
         fi
     fi
+    if [ "$DO_SERVICE" -eq 1 ] && [ "$OS" = "linux" ]; then
+        resolve_service_scope
+        info "[dry-run]   systemd: $(service_unit_dir_for "$SERVICE_SCOPE")/rbackup-web.service（enable --now）"
+    else
+        info "[dry-run]   systemd: 跳过"
+    fi
     exit 0
 fi
 
@@ -559,6 +849,9 @@ fi
 } > "$MANIFEST"
 printf '%s\n' "$VERSION" > "$METADIR/VERSION"
 
+# ---------- systemd 常驻服务（默认启用；--no-service 关闭） ----------
+install_service
+
 # ---------- 收尾 ----------
 ok "安装完成：$BIN_NAME $VERSION（$MODE 级）"
 printf '\n' >&2
@@ -579,5 +872,10 @@ case ":$PATH:" in
         ;;
 esac
 
-info "启动：$TUI_NAME（终端）或 $WEB_NAME --web-trust-proxy（网页，建议由 systemd 托管）"
-info "卸载：$BIN_NAME 安装器 --uninstall   或重跑 install.sh --uninstall"
+if [ "$DO_SERVICE" -eq 1 ] && [ "$OS" = "linux" ]; then
+    info "服务：rbackup-web.service（$SERVICE_SCOPE 级；systemctl status rbackup-web）"
+    info "卸载：bash install.sh --uninstall（会同时停止并移除服务）"
+else
+    info "启动：$TUI_NAME（终端）或 $WEB_NAME（网页）"
+    info "卸载：bash install.sh --uninstall"
+fi

@@ -19,13 +19,21 @@ CSRF 同源校验、限流/审计客户端 IP 都能自动正确。
 ## 1. 安装
 
 ```sh
-curl -fsSL https://github.com/lockejet/rbackup-ui/releases/latest/download/install.sh | bash
-# 或从源码：make install
+# 系统级：/usr/local/bin + 系统级 systemd 服务（默认启用），反向代理模式
+curl -fsSL https://github.com/lockejet/rbackup-ui/releases/latest/download/install.sh \
+  | sudo bash -s -- --system --service-extra-args "--web-trust-proxy"
+
+# 用户级：~/.local/bin + 用户级 systemd 单元
+curl -fsSL https://github.com/lockejet/rbackup-ui/releases/latest/download/install.sh \
+  | bash -s -- --user --service-extra-args "--web-trust-proxy"
+# 或从源码：sudo make install-system
 ```
 
 安装后 `~/.local/bin/` 下有三个真实文件：`rbackup-tui`、`rbackup-web`
 （与 tui 同一 inode 的硬链接）、`rbackup-cli`（bash 引擎，也会内嵌在二进制中，
-首次运行释放到 `~/.local/share/rbackup-ui/backend/`）。
+首次运行释放到 `~/.local/share/rbackup-ui/backend/`）。安装器同时把
+`rbackup-web.service` 写到对应作用域并 `enable --now`；若配置目录还没有登录凭据，
+会自动生成 `web.token` 并只打印这一次明文。
 
 ## 2. 准备凭据
 
@@ -43,9 +51,18 @@ openssl rand -base64 32 > ~/.config/rbackup-ui/web.token
 chmod 600 ~/.config/rbackup-ui/web.token ~/.config/rbackup-ui/web.passwd
 ```
 
-## 3. systemd（单一进程来源）
+## 3. systemd（单一进程来源，安装器已默认配置）
 
-仓库自带模板 `contrib/systemd/rbackup-web.service`：
+安装器默认已经完成这一步。**跳过本节**即可；只在需要自定义单元时手工处理。
+
+改参数（端口、`--web-trust-proxy` 等）最省事的方式是重跑安装器：
+
+```sh
+curl -fsSL https://github.com/lockejet/rbackup-ui/releases/latest/download/install.sh \
+  | sudo bash -s -- --system --service-extra-args "--web-trust-proxy"
+```
+
+或使用仓库自带模板 `contrib/systemd/rbackup-web.service` 手工覆盖：
 
 ```sh
 cd /path/to/rbackup-ui
@@ -159,3 +176,20 @@ ExecStart=%h/.local/bin/gocryptfs-web --listen 127.0.0.1:30032 --trust-proxy
 
 Windows 客户端直接访问上述域名或 IP:端口即可（无需装客户端）；自签证书需先
 把 CA/证书导入系统信任区，或用域名 + 正式证书。
+
+## 8. 卸载
+
+安装器会**先停止、禁用并移除 `rbackup-web.service`（用户级与系统级都尝试）**，再按清单删除文件：
+
+```sh
+# 系统级
+curl -fsSL https://github.com/lockejet/rbackup-ui/releases/latest/download/install.sh \
+  | sudo bash -s -- --system --uninstall
+
+# 用户级
+curl -fsSL https://github.com/lockejet/rbackup-ui/releases/latest/download/install.sh \
+  | bash -s -- --user --uninstall
+```
+
+配置、凭据与日志不会删除；彻底清理需自行
+`rm -rf ~/.config/rbackup-ui ~/.local/share/rbackup-ui ~/.local/state/rbackup-ui`。
