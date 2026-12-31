@@ -168,3 +168,26 @@ func TestParseCLIBashAndDoctor(t *testing.T) {
 		t.Fatal("--bash 缺值应报错")
 	}
 }
+
+func TestParseConfigBackupMode(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	cfg, err := ParseConfig(write("default.ini", "[task_a]\nsrc=/a\ndst=/b\n"))
+	if err != nil || cfg.Global.BackupMode != "remote" {
+		t.Fatalf("默认应为 remote: %v %q", err, cfg.Global.BackupMode)
+	}
+	cfg, err = ParseConfig(write("local.ini", "BACKUP_MODE=local\n[task_a]\nsrc=/a\ndst=/b\n"))
+	if err != nil || cfg.Global.BackupMode != "local" {
+		t.Fatalf("应解析为 local: %v %q", err, cfg.Global.BackupMode)
+	}
+	cfg, err = ParseConfig(write("bad.ini", "BACKUP_MODE=bogus\n[task_a]\nsrc=/a\ndst=/b\n"))
+	if err != nil || cfg.Global.BackupMode != "remote" {
+		t.Fatalf("非法值应回退 remote: %v %q", err, cfg.Global.BackupMode)
+	}
+}

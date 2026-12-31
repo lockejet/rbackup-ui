@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -289,41 +290,97 @@ func TestWebUnknownTask(t *testing.T) {
 	}
 }
 
-func TestWebDangerRequiresPreview(t *testing.T) {
+func TestWebDangerRunsDirectly(t *testing.T) {
 	env := newTestEnv(t, nil)
 
-	// 直接跑危险任务：需要确认
+	// 危险任务不再要求 previewToken/confirm（确认已移到前端弹窗）
 	code, data := env.do(t, http.MethodPost, "/api/jobs", map[string]any{"tasks": []string{"danger"}}, env.csrf)
-	if code != http.StatusForbidden || !strings.Contains(string(data), "confirm_required") {
-		t.Fatalf("应 confirm_required，got %d %s", code, data)
-	}
-
-	// 带 confirm 但没有预览：需要预览
-	code, data = env.do(t, http.MethodPost, "/api/jobs",
-		map[string]any{"tasks": []string{"danger"}, "confirm": true}, env.csrf)
-	if code != http.StatusForbidden || !strings.Contains(string(data), "preview_required") {
-		t.Fatalf("应 preview_required，got %d %s", code, data)
-	}
-
-	// Dry-run 预览
-	code, _ = env.do(t, http.MethodPost, "/api/jobs",
-		map[string]any{"tasks": []string{"danger"}, "dryRun": true}, env.csrf)
 	if code != http.StatusAccepted {
-		t.Fatalf("dryrun 应 202，got %d", code)
+		t.Fatalf("危险任务应直接接受，got %d %s", code, data)
+	}
+	var resp struct {
+		Job *jobSnapshot `json:"job"`
+	}
+	_ = json.Unmarshal(data, &resp)
+	if resp.Job == nil || resp.Job.StartSeq == 0 {
+		t.Fatalf("启动响应应带 startSeq: %s", data)
 	}
 	last := env.waitLastJob(t, "done")
-	token, _ := last["previewToken"].(string)
-	if token == "" {
-		t.Fatal("dry-run 成功后应返回 previewToken")
+	if last["kind"] != "run" {
+		t.Fatalf("kind 应为 run: %v", last["kind"])
+	}
+}
+
+func TestWebSSEReplaySince(t *testing.T) {
+	env := newTestEnv(t, nil)
+	code, data := env.do(t, http.MethodPost, "/api/jobs", map[string]any{"tasks": []string{"safe"}}, env.csrf)
+	if code != http.StatusAccepted {
+		t.Fatalf("job 提交失败: %d %s", code, data)
+	}
+	last := env.waitLastJob(t, "done")
+	seq, ok := last["startSeq"].(float64)
+	if !ok || seq == 0 {
+		t.Fatalf("lastJob 应带 startSeq: %v", last)
 	}
 
-	// 带预览 token 执行
-	code, data = env.do(t, http.MethodPost, "/api/jobs",
-		map[string]any{"tasks": []string{"danger"}, "confirm": true, "previewToken": token}, env.csrf)
-	if code != http.StatusAccepted {
-		t.Fatalf("带预览执行应 202，got %d %s", code, data)
+	req, err := http.NewRequest(http.MethodGet,
+		env.ts.URL+"/api/events?since="+strconv.FormatInt(int64(seq), 10), nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	env.waitLastJob(t, "done")
+	resp, err := env.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	lines := make(chan string, 1024)
+	go func() {
+		sc := bufio.NewScanner(resp.Body)
+		for sc.Scan() {
+			lines <- sc.Text()
+		}
+		close(lines)
+	}()
+
+	var gotLog, gotTaskResult, gotJobID bool
+	deadline := time.After(10 * time.Second)
+	for !(gotLog && gotTaskResult && gotJobID) {
+		select {
+		case line, ok := <-lines:
+			if !ok {
+				t.Fatalf("重放流提前结束（log=%v task_result=%v jobId=%v）", gotLog, gotTaskResult, gotJobID)
+			}
+			switch {
+			case strings.HasPrefix(line, "event: log"):
+				gotLog = true
+			case strings.HasPrefix(line, "event: task_result"):
+				gotTaskResult = true
+			case strings.HasPrefix(line, "data:") && strings.Contains(line, `"jobId"`):
+				gotJobID = true
+			}
+		case <-deadline:
+			t.Fatalf("SSE 重放超时（log=%v task_result=%v jobId=%v）", gotLog, gotTaskResult, gotJobID)
+		}
+	}
+	_ = resp.Body.Close()
+}
+
+func TestWebMountCheckSelectedTasks(t *testing.T) {
+	env := newTestEnv(t, nil)
+	code, data := env.do(t, http.MethodPost, "/api/jobs",
+		map[string]any{"tasks": []string{"safe"}, "mountCheck": true}, env.csrf)
+	if code != http.StatusAccepted {
+		t.Fatalf("mountcheck(jobs) 应 202，got %d %s", code, data)
+	}
+	last := env.waitLastJob(t, "done", "failed")
+	if last["kind"] != "mountcheck" {
+		t.Fatalf("kind 应为 mountcheck: %v", last["kind"])
+	}
+	tasks, _ := last["tasks"].([]any)
+	if len(tasks) != 1 || tasks[0] != "safe" {
+		t.Fatalf("mountcheck 应只检查选中任务，got %v", last["tasks"])
+	}
 }
 
 func TestWebBusyAndCancel(t *testing.T) {

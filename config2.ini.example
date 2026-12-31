@@ -3,7 +3,10 @@
 # 放置于脚本同目录下，或通过 --config 指定其他路径
 # ============================================================
 
-# 全局 SSH 参数
+# 备份模式: remote（默认，经 ssh 备份到 HOST）/ local（本机 rsync，不用 SSH）
+#BACKUP_MODE=remote
+
+# 全局 SSH 参数（仅 remote 模式使用）
 HOST=example.com
 SSH_PORT=22
 SSH_USER=admin

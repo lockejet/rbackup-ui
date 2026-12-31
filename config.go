@@ -7,6 +7,7 @@ import (
 )
 
 type GlobalConfig struct {
+	BackupMode   string
 	Host         string
 	SSHPort      string
 	SSHUser      string
@@ -48,6 +49,7 @@ type Config struct {
 
 func defaultGlobal() GlobalConfig {
 	return GlobalConfig{
+		BackupMode:   "remote",
 		Host:         "localhost",
 		SSHPort:      "22",
 		SSHUser:      "admin",
@@ -100,6 +102,8 @@ func ParseConfig(path string) (*Config, error) {
 
 		if current == nil {
 			switch key {
+			case "BACKUP_MODE":
+				cfg.Global.BackupMode = strings.ToLower(strings.TrimSpace(val))
 			case "HOST":
 				cfg.Global.Host = val
 			case "SSH_PORT":
@@ -156,6 +160,9 @@ func ParseConfig(path string) (*Config, error) {
 		}
 	}
 
+	if cfg.Global.BackupMode != "local" {
+		cfg.Global.BackupMode = "remote"
+	}
 	return cfg, scanner.Err()
 }
 

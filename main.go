@@ -163,11 +163,9 @@ func (s InteractState) String() string {
 }
 
 type ConfirmState struct {
-	Queue        []*Task
-	Index        int
-	Decisions    map[string]bool
-	NonDangerous []*Task
-	DryRun       bool
+	Queue  []*Task // 危险任务（用于展示）
+	All    []*Task // 本次选中的全部任务（保持顺序）
+	DryRun bool
 }
 
 type App struct {
@@ -223,6 +221,8 @@ type App struct {
 
 	confirmState  *ConfirmState
 	interactState InteractState
+	confirmGen    int
+	confirmStop   chan struct{}
 
 	paused atomic.Bool
 
@@ -882,8 +882,9 @@ func (a *App) updateStatusLine1() {
 func (a *App) updateStatusLine2() {
 	if a.confirmState != nil {
 		a.statusLine2.SetText(
-			"[yellow]确认:[-] y 确认 n 跳过 a 全部确认 s 全部跳过    " +
-				"[yellow]滚动:[-] " + k("↑↓/jk") + " " + k("PgUp/PgDn") +
+			"[yellow]危险操作:[-] 10 秒后自动执行    " +
+				"[yellow]继续:[-] " + k("Enter/y") + "  [yellow]取消:[-] " + k("Esc/n") +
+				"    [yellow]滚动:[-] " + k("↑↓/jk") + " " + k("PgUp/PgDn") +
 				" " + k("←→/hl") + " " + k("0/$"))
 		return
 	}
@@ -992,15 +993,21 @@ func (a *App) updateHeader() {
 	}
 	policy := a.cfg.Global.MountPolicy
 
+	var second string
+	if a.cfg.Global.BackupMode == "local" {
+		second = fmt.Sprintf("[yellow]模式:[-] 本地（不经 SSH）  [yellow]日志:[-] %s  [yellow]统计:[-] %s",
+			shortenPath(logPath), shortenPath(statsPath))
+	} else {
+		second = fmt.Sprintf("[yellow]远端:[-] %s@%s:%s  [yellow]日志:[-] %s  [yellow]统计:[-] %s",
+			sshUser, a.cfg.Global.Host, a.cfg.Global.SSHPort,
+			shortenPath(logPath), shortenPath(statsPath))
+	}
 	txt := fmt.Sprintf(
-		"[yellow]脚本:[-] %s  [yellow]配置:[-] %s  [yellow]策略:[-] %s（%s）\n"+
-			"[yellow]远端:[-] %s@%s:%s  [yellow]日志:[-] %s  [yellow]统计:[-] %s",
+		"[yellow]脚本:[-] %s  [yellow]配置:[-] %s  [yellow]策略:[-] %s（%s）\n%s",
 		shortenPath(a.scriptPath),
 		shortenPath(a.configPath),
 		policy, policyDesc(policy),
-		sshUser, a.cfg.Global.Host, a.cfg.Global.SSHPort,
-		shortenPath(logPath),
-		shortenPath(statsPath))
+		second)
 	a.header.SetText(txt)
 }
 
@@ -1021,14 +1028,16 @@ func (a *App) refreshTasks() {
 		a.table.SetCell(0, i, headerCell(h))
 	}
 
-	var currentConfirmName string
-	if a.confirmState != nil && a.confirmState.Index < len(a.confirmState.Queue) {
-		currentConfirmName = a.confirmState.Queue[a.confirmState.Index].Name
+	confirming := map[string]bool{}
+	if a.confirmState != nil {
+		for _, t := range a.confirmState.Queue {
+			confirming[t.Name] = true
+		}
 	}
 
 	for i, task := range a.cfg.Tasks {
 		row := i + 1
-		highlight := currentConfirmName != "" && task.Name == currentConfirmName
+		highlight := confirming[task.Name]
 		bg := tcell.ColorDarkRed
 		fg := tcell.ColorWhite
 
@@ -1124,18 +1133,19 @@ func (a *App) buildRsyncCommand(t *Task) string {
 		parts = append(parts, "--remove-source-files")
 	}
 
-	sshCmd := fmt.Sprintf("ssh -p %s -i %s", g.SSHPort, g.SSHKey)
-	parts = append(parts, "-e", fmt.Sprintf("\"%s\"", sshCmd))
-	parts = append(parts, fmt.Sprintf("\"%s\"", t.Src))
-
-	sshUser := g.SSHUser
-	if sshUser == "" {
-		sshUser = "admin"
-	}
 	fullDst := t.Dst
-	if !strings.Contains(fullDst, "@") {
-		fullDst = fmt.Sprintf("%s@%s:%s", sshUser, g.Host, fullDst)
+	if g.BackupMode != "local" {
+		sshCmd := fmt.Sprintf("ssh -p %s -i %s", g.SSHPort, g.SSHKey)
+		parts = append(parts, "-e", fmt.Sprintf("\"%s\"", sshCmd))
+		sshUser := g.SSHUser
+		if sshUser == "" {
+			sshUser = "admin"
+		}
+		if !strings.Contains(fullDst, "@") {
+			fullDst = fmt.Sprintf("%s@%s:%s", sshUser, g.Host, fullDst)
+		}
 	}
+	parts = append(parts, fmt.Sprintf("\"%s\"", t.Src))
 	parts = append(parts, fmt.Sprintf("\"%s\"", fullDst))
 
 	return strings.Join(parts, " ")
@@ -1456,37 +1466,25 @@ func (a *App) globalInputCapture(event *tcell.EventKey) *tcell.EventKey {
 
 // ---------- 危险确认 ----------
 func (a *App) handleConfirmKey(event *tcell.EventKey) *tcell.EventKey {
-	if event.Key() == tcell.KeyCtrlC {
+	switch event.Key() {
+	case tcell.KeyCtrlC, tcell.KeyEscape:
 		a.confirmAllSkip()
 		return nil
-	}
-	if event.Key() == tcell.KeyEscape {
+	case tcell.KeyEnter:
+		a.confirmAllConfirm()
 		return nil
 	}
 	if event.Key() == tcell.KeyRune {
 		switch event.Rune() {
-		case 'q', 'Q':
-			return nil
-		}
-	}
-	a.handleLogScroll(event)
-
-	if event.Key() == tcell.KeyRune {
-		switch event.Rune() {
-		case 'y', 'Y':
-			a.confirmCurrent(true)
-			return nil
-		case 'n', 'N':
-			a.confirmCurrent(false)
-			return nil
-		case 'a', 'A':
+		case 'y', 'Y', 'a', 'A':
 			a.confirmAllConfirm()
 			return nil
-		case 's', 'S':
+		case 'n', 'N', 's', 'S', 'q', 'Q':
 			a.confirmAllSkip()
 			return nil
 		}
 	}
+	a.handleLogScroll(event)
 	return nil
 }
 
@@ -1767,158 +1765,144 @@ func (a *App) dryRunSelected() {
 }
 
 func (a *App) planRun(tasks []*Task, dryRun bool) {
-	var dangerous, safe []*Task
+	var dangerous []*Task
 	for _, t := range tasks {
 		if t.IsDangerous(a.cfg.Global) {
 			dangerous = append(dangerous, t)
-		} else {
-			safe = append(safe, t)
 		}
 	}
-	if len(dangerous) == 0 {
+	if dryRun || len(dangerous) == 0 {
 		a.startRun(tasks, dryRun)
 		return
 	}
-	a.confirmState = &ConfirmState{
-		Queue:        dangerous,
-		Index:        0,
-		Decisions:    make(map[string]bool),
-		NonDangerous: safe,
-		DryRun:       dryRun,
-	}
+	a.confirmState = &ConfirmState{Queue: dangerous, All: tasks, DryRun: dryRun}
 	a.interactState = InteractConfirming
-
 	a.logPart.Clear()
-	a.showConfirmStep()
+	a.showConfirmPrompt()
 	a.updateStatusBar()
 }
 
-func (a *App) showConfirmStep() {
+func (a *App) showConfirmPrompt() {
 	cs := a.confirmState
 	if cs == nil {
 		return
 	}
-	if cs.Index >= len(cs.Queue) {
-		a.finishConfirm()
-		return
-	}
-
-	task := cs.Queue[cs.Index]
-	total := len(cs.Queue)
-	idx := cs.Index + 1
-
 	sep := strings.Repeat("-", 80)
 	fmt.Fprintln(a.logPart, "[gray]"+sep+"[-]")
-	fmt.Fprintf(a.logPart, "[red::b]⚠ 危险确认 %d/%d[-:-:-]\n", idx, total)
-	fmt.Fprintf(a.logPart, "  [yellow]任务:[-] %s\n", task.Name)
-
-	var flags []string
-	if task.NeedsDelete() {
-		flags = append(flags, "--delete")
-	}
-	if task.NeedsRemoveSource(a.cfg.Global) {
-		flags = append(flags, "--remove-source-files")
-	}
-	fmt.Fprintf(a.logPart, "  [yellow]危险选项:[-] %s\n", strings.Join(flags, ", "))
-
-	if task.NeedsDelete() {
-		fmt.Fprintln(a.logPart, "  [yellow]说明:[-] --delete 会删除目标端多余文件（进回收站）")
-	}
-	if task.NeedsRemoveSource(a.cfg.Global) {
-		fmt.Fprintln(a.logPart, "  [red]说明: --remove-source-files 会删除本地源文件（不可恢复）[-]")
+	fmt.Fprintln(a.logPart, "[red::b]⚠ 危险操作确认[-:-:-]")
+	fmt.Fprintln(a.logPart, "[yellow]以下任务包含删除类操作：[-]")
+	for _, task := range cs.Queue {
+		var flags []string
+		if task.NeedsDelete() {
+			flags = append(flags, "--delete")
+		}
+		if task.NeedsRemoveSource(a.cfg.Global) {
+			flags = append(flags, "--remove-source-files")
+		}
+		fmt.Fprintf(a.logPart, "  [yellow]任务:[-] %s  [red]%s[-]\n", task.Name, strings.Join(flags, ", "))
 	}
 	fmt.Fprintln(a.logPart, "")
-	fmt.Fprintln(a.logPart, "  [white]y[-]=确认  [white]n[-]=跳过  [white]a[-]=全部确认  [white]s[-]=全部跳过")
+	fmt.Fprintln(a.logPart, "  [white]Enter/y[-]=继续执行   [white]Esc/n[-]=取消操作")
+	fmt.Fprintln(a.logPart, "  [yellow]10 秒后自动继续执行；取消可阻止本次操作。[-]")
 	fmt.Fprintln(a.logPart, "[gray]"+sep+"[-]")
 	a.logPart.ScrollToEnd()
-
-	a.startStatusBlink(fmt.Sprintf("⚠ 等待确认 %d/%d", idx, total))
-
-	for i, t := range a.cfg.Tasks {
-		if t.Name == task.Name {
-			a.table.Select(i+1, 0)
-			break
-		}
-	}
 	a.refreshTasks()
 	a.setFocus("interact")
-	a.updateStatusBar()
+	a.startConfirmCountdown(10)
 }
 
-func (a *App) confirmCurrent(confirm bool) {
-	cs := a.confirmState
-	if cs == nil || cs.Index >= len(cs.Queue) {
-		return
+func (a *App) startConfirmCountdown(secs int) {
+	a.stopConfirmCountdown()
+	a.confirmGen++
+	gen := a.confirmGen
+	stop := make(chan struct{})
+	a.confirmStop = stop
+	render := func(left int) {
+		a.app.QueueUpdateDraw(func() {
+			if a.confirmGen != gen || a.confirmState == nil {
+				return
+			}
+			a.statusLine1.SetText(fmt.Sprintf(
+				"[red::b]⚠ 危险操作：%d 秒后自动执行（Enter/y 继续，Esc/n 取消）[-:-:-]", left))
+		})
 	}
-	task := cs.Queue[cs.Index]
-	cs.Decisions[task.Name] = confirm
-	if confirm {
-		fmt.Fprintln(a.logPart, "[green]→ 已确认[-]")
-	} else {
-		fmt.Fprintln(a.logPart, "[yellow]→ 已跳过[-]")
+	render(secs)
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		left := secs
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				left--
+				if left <= 0 {
+					a.app.QueueUpdateDraw(func() {
+						if a.confirmGen != gen || a.confirmState == nil {
+							return
+						}
+						a.confirmAllConfirm()
+					})
+					return
+				}
+				render(left)
+			}
+		}
+	}()
+}
+
+func (a *App) stopConfirmCountdown() {
+	if a.confirmStop != nil {
+		close(a.confirmStop)
+		a.confirmStop = nil
 	}
-	a.logPart.ScrollToEnd()
-	cs.Index++
-	a.showConfirmStep()
+	a.confirmGen++
 }
 
 func (a *App) confirmAllConfirm() {
-	cs := a.confirmState
-	if cs == nil {
+	if a.confirmState == nil {
 		return
 	}
-	fmt.Fprintln(a.logPart, "[green]→ 已全部确认[-]")
-	for i := cs.Index; i < len(cs.Queue); i++ {
-		cs.Decisions[cs.Queue[i].Name] = true
-	}
-	a.logPart.ScrollToEnd()
-	a.finishConfirm()
+	a.finishConfirm(true)
 }
 
 func (a *App) confirmAllSkip() {
+	if a.confirmState == nil {
+		return
+	}
+	a.finishConfirm(false)
+}
+
+func (a *App) finishConfirm(run bool) {
 	cs := a.confirmState
 	if cs == nil {
 		return
 	}
-	fmt.Fprintln(a.logPart, "[yellow]→ 已全部跳过[-]")
-	for i := cs.Index; i < len(cs.Queue); i++ {
-		cs.Decisions[cs.Queue[i].Name] = false
-	}
-	a.logPart.ScrollToEnd()
-	a.finishConfirm()
-}
-
-func (a *App) finishConfirm() {
-	cs := a.confirmState
-	a.stopStatusBlink()
+	a.stopConfirmCountdown()
 	a.confirmState = nil
+	a.interactState = InteractIdle
 	a.refreshTasks()
-
-	var toRun []*Task
-	for _, t := range cs.Queue {
-		if cs.Decisions[t.Name] {
-			toRun = append(toRun, t)
-		}
-	}
-	toRun = append(toRun, cs.NonDangerous...)
-
-	if len(toRun) == 0 {
-		fmt.Fprintln(a.logPart, "[red]无可执行任务，返回主界面。[-]")
+	if !run {
+		fmt.Fprintln(a.logPart, "[yellow]→ 已取消本次操作，未执行任何任务。[-]")
 		a.logPart.ScrollToEnd()
-		a.interactState = InteractIdle
 		a.setFocus("table")
-		a.setStatus("[yellow]无可执行任务[-]")
+		a.setStatus("[yellow]已取消[-]")
+		a.updateStatusBar()
 		return
 	}
-
-	fmt.Fprintln(a.logPart, "")
-	fmt.Fprintf(a.logPart, "[yellow]开始执行 %d 个任务...[-]\n", len(toRun))
+	tasks := cs.All
+	if len(tasks) == 0 {
+		tasks = cs.Queue
+	}
+	fmt.Fprintln(a.logPart, "[green]→ 已确认，开始执行[-]")
+	fmt.Fprintf(a.logPart, "[yellow]开始执行 %d 个任务...[-]\n", len(tasks))
 	a.logPart.ScrollToEnd()
-
+	dryRun := cs.DryRun
 	go func() {
 		time.Sleep(500 * time.Millisecond)
 		a.app.QueueUpdateDraw(func() {
-			a.startRun(toRun, cs.DryRun)
+			a.startRun(tasks, dryRun)
 		})
 	}()
 }
@@ -2249,7 +2233,7 @@ func (a *App) runMountCheck() {
 	a.cancel = cancel
 
 	a.logPart.Clear()
-	fmt.Fprintln(a.logPart, tview.Escape("正在检查远端挂载状态..."))
+	fmt.Fprintln(a.logPart, tview.Escape("正在检查挂载状态..."))
 	a.setFocus("interact")
 	a.updateStatusBar()
 
@@ -2265,7 +2249,7 @@ func (a *App) runMountCheck() {
 			})
 		}()
 
-		res := StreamCheckMount(ctx, a.scriptPath, a.configPath, func(line string) {
+		res := StreamCheckMount(ctx, a.scriptPath, a.configPath, nil, func(line string) {
 			clean := ansiRe.ReplaceAllString(line, "")
 			if shouldFilterLine(clean) {
 				return
@@ -2419,7 +2403,7 @@ func (a *App) updateHelp() {
 
 // ---------- 过滤与错误识别 ----------
 var filterPrefixes = []string{
-	"备份脚本启动 (PID:", "脚本路径:", "配置文件:", "远程主机:",
+	"备份脚本启动 (PID:", "脚本路径:", "配置文件:", "远程主机:", "备份模式:",
 	"日志文件:", "统计文件:", "挂载门禁:", "任务选择:", "强制模式:", "提权已启用:",
 	"模式: 任务模式", "模式: 临时任务", "模式: 仅挂载检查",
 	"[CHECK-MOUNT]", "[DRY-RUN]", "汇总:", "跳过 0", "失败 0", "挂载门禁失败 0",

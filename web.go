@@ -546,6 +546,7 @@ type jobSnapshot struct {
 	DryRun       bool       `json:"dryRun"`
 	State        string     `json:"state"`
 	StartedAt    time.Time  `json:"startedAt"`
+	StartSeq     int64      `json:"startSeq,omitempty"`
 	FinishedAt   *time.Time `json:"finishedAt,omitempty"`
 	CurrentTask  string     `json:"currentTask,omitempty"`
 	Finished     int        `json:"finished"`
@@ -635,24 +636,9 @@ func (j *webJobs) snapshots() (cur, last *jobSnapshot) {
 
 // start 启动一个 job；任务名必须已在 handler 侧校验过。
 func (j *webJobs) start(kind jobKind, cfg *Config, names []string, dryRun, confirm bool, previewToken string) (*jobSnapshot, error) {
-	if kind == jobKindRun {
-		var dangerous []string
-		for _, n := range names {
-			t := cfg.TaskMap[n]
-			if t != nil && t.IsDangerous(cfg.Global) {
-				dangerous = append(dangerous, n)
-			}
-		}
-		if len(dangerous) > 0 {
-			if !confirm {
-				return nil, errNeedConfirm
-			}
-			if !j.previewValid(names, previewToken) {
-				return nil, errNeedPreview
-			}
-		}
-	}
-
+	// 危险任务的前置确认已移到界面层（Web 弹窗 / TUI 弹窗），后端不再强制 previewToken。
+	_ = confirm
+	_ = previewToken
 	j.mu.Lock()
 	if j.cur != nil {
 		j.mu.Unlock()
@@ -680,7 +666,10 @@ func (j *webJobs) start(kind jobKind, cfg *Config, names []string, dryRun, confi
 	j.cur = cur
 	j.mu.Unlock()
 
-	j.hub.publish("job_state", map[string]any{"jobId": snap.ID, "state": "running", "kind": string(kind)})
+	ev := j.hub.publish("job_state", map[string]any{"jobId": snap.ID, "state": "running", "kind": string(kind)})
+	j.mu.Lock()
+	snap.StartSeq = ev.ID
+	j.mu.Unlock()
 	go j.run(ctx, cfg, cur, kind, names, dryRun)
 	return snap.clone(), nil
 }
@@ -725,7 +714,7 @@ func (j *webJobs) run(ctx context.Context, cfg *Config, cur *jobRun, kind jobKin
 		snap.CurrentTask = name
 		j.mu.Unlock()
 		j.hub.publish("task_start", map[string]any{
-			"task": name, "index": idx + 1, "total": len(names), "dryRun": dryRun,
+			"jobId": snap.ID, "task": name, "index": idx + 1, "total": len(names), "dryRun": dryRun,
 		})
 
 		taskStart := time.Now()
@@ -734,7 +723,7 @@ func (j *webJobs) run(ctx context.Context, cfg *Config, cur *jobRun, kind jobKin
 			if line == "" {
 				return
 			}
-			j.hub.publish("log", map[string]any{"task": name, "line": line, "stream": "out"})
+			j.hub.publish("log", map[string]any{"jobId": snap.ID, "task": name, "line": line, "stream": "out"})
 		}
 		var res *TaskResult
 		if dryRun {
@@ -754,6 +743,7 @@ func (j *webJobs) run(ctx context.Context, cfg *Config, cur *jobRun, kind jobKin
 		}
 
 		payload := map[string]any{
+			"jobId":      snap.ID,
 			"task":       name,
 			"result":     result,
 			"exitCode":   res.ExitCode,
@@ -781,6 +771,7 @@ func (j *webJobs) run(ctx context.Context, cfg *Config, cur *jobRun, kind jobKin
 	}
 
 	j.hub.publish("job_summary", map[string]any{
+		"jobId": snap.ID,
 		"files": cumFiles, "filesTotal": cumFilesTotal,
 		"totalSize": formatBytes(cumBytesTotal),
 		"data":      formatBytes(cumBytesSent) + " / " + formatBytes(cumBytesRecv),
@@ -803,8 +794,9 @@ func (j *webJobs) run(ctx context.Context, cfg *Config, cur *jobRun, kind jobKin
 }
 
 func (j *webJobs) runMountCheck(ctx context.Context, cur *jobRun) bool {
+	snap := cur.snap
 	j.hub.publish("task_start", map[string]any{
-		"task": "__mountcheck__", "index": 1, "total": 1, "dryRun": true,
+		"jobId": snap.ID, "task": "__mountcheck__", "index": 1, "total": 1, "dryRun": true,
 	})
 	start := time.Now()
 	onLine := func(line string) {
@@ -812,9 +804,9 @@ func (j *webJobs) runMountCheck(ctx context.Context, cur *jobRun) bool {
 		if line == "" {
 			return
 		}
-		j.hub.publish("log", map[string]any{"task": "__mountcheck__", "line": line, "stream": "out"})
+		j.hub.publish("log", map[string]any{"jobId": snap.ID, "task": "__mountcheck__", "line": line, "stream": "out"})
 	}
-	res := StreamCheckMount(ctx, j.script, j.confPath, onLine)
+	res := StreamCheckMount(ctx, j.script, j.confPath, snap.Tasks, onLine)
 	result := "success"
 	if ctx.Err() != nil {
 		result = "canceled"
@@ -822,7 +814,7 @@ func (j *webJobs) runMountCheck(ctx context.Context, cur *jobRun) bool {
 		result = "failed"
 	}
 	j.hub.publish("task_result", map[string]any{
-		"task": "__mountcheck__", "result": result, "exitCode": res.ExitCode,
+		"jobId": snap.ID, "task": "__mountcheck__", "result": result, "exitCode": res.ExitCode,
 		"durationMs": time.Since(start).Milliseconds(), "duration": formatDuration(time.Since(start)),
 	})
 	return result == "success"
@@ -1422,6 +1414,7 @@ type taskDTO struct {
 type configDTO struct {
 	Path    string `json:"path"`
 	Script  string `json:"script"`
+	Mode    string `json:"mode"`
 	Host    string `json:"host"`
 	SSHPort string `json:"sshPort"`
 	SSHUser string `json:"sshUser"`
@@ -1459,7 +1452,7 @@ func (s *webServer) handleState(w http.ResponseWriter, r *http.Request) {
 		resp.ConfigError = err.Error()
 	} else {
 		resp.Config = configDTO{
-			Path: s.configPath, Script: s.scriptPath,
+			Path: s.configPath, Script: s.scriptPath, Mode: cfg.Global.BackupMode,
 			Host: cfg.Global.Host, SSHPort: cfg.Global.SSHPort, SSHUser: cfg.Global.SSHUser,
 			Policy: cfg.Global.MountPolicy, LogDir: resolveLogDir(cfg.Global.LogDir, s.scriptPath),
 		}
@@ -1533,12 +1526,6 @@ func (s *webServer) handleJobs(w http.ResponseWriter, r *http.Request) {
 	case err == nil:
 	case errors.Is(err, errJobBusy):
 		jsonErr(w, http.StatusConflict, "busy", "已有任务在运行")
-		return
-	case errors.Is(err, errNeedConfirm):
-		jsonErr(w, http.StatusForbidden, "confirm_required", "包含危险任务（删除/删除源文件），需要确认")
-		return
-	case errors.Is(err, errNeedPreview):
-		jsonErr(w, http.StatusForbidden, "preview_required", "危险任务需要先执行一次成功的 Dry-run 预览")
 		return
 	default:
 		jsonErr(w, http.StatusInternalServerError, "internal", "启动任务失败")

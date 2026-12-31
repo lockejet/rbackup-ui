@@ -128,7 +128,7 @@ jobs:
         run: |
           set -euo pipefail
           for f in rbackup-cli install.sh \
-                   tools/test-install-service.sh \
+                   tools/test-local-mode.sh tools/test-install-service.sh \
                    integrations/lazyrsync/rbackup-gate.sh \
                    integrations/lazyrsync/test-gate.sh; do
             bash -n "$f"
@@ -153,6 +153,9 @@ jobs:
           test "$dir" = "/tmp/fake-home/.local/state/rbackup-ui/log" \
             || { echo "✗ XDG 回退目录不符: $dir"; exit 1; }
           echo "✓ XDG 回退目录: $dir"
+
+      - name: BACKUP_MODE(local/remote) 自测
+        run: bash tools/test-local-mode.sh
 
       - name: shellcheck 新增脚本（阻塞）
         run: shellcheck --severity=error install.sh integrations/lazyrsync/rbackup-gate.sh

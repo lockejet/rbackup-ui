@@ -89,8 +89,8 @@ try {
         <div class="toolbar">
           <label class="chk"><input type="checkbox" id="selectAll"> <span data-i18n="tasks.selectAll">全选</span></label>
           <button id="runBtn" class="primary" data-i18n="tasks.run">运行选中</button>
-          <button id="dryBtn" data-i18n="tasks.dryRun">Dry-run 预览</button>
-          <button id="mountBtn" data-i18n="tasks.mountCheck">挂载检查</button>
+          <label class="chk"><input type="checkbox" id="dryOnlyChk"> <span data-i18n="tasks.dryOnly">仅干运行</span></label>
+          <label class="chk"><input type="checkbox" id="mountOnlyChk"> <span data-i18n="tasks.mountOnly">仅挂载检查</span></label>
           <button id="cancelBtn" class="danger hidden" data-i18n="tasks.cancel">取消运行</button>
         </div>
       </div>
@@ -128,9 +128,10 @@ try {
   <div class="modal-card">
     <h3 id="modalTitle" data-i18n="confirm.title">确认执行</h3>
     <div id="modalBody"></div>
+    <p id="modalCountdown" class="hint small hidden"></p>
     <div class="modal-actions">
       <button id="modalCancel" class="ghost" data-i18n="common.cancel">取消</button>
-      <button id="modalOk" class="danger" data-i18n="confirm.ok">确认执行</button>
+      <button id="modalOk" class="danger" data-i18n="confirm.continue">继续执行</button>
     </div>
   </div>
 </div>

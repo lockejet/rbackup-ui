@@ -639,3 +639,22 @@ CLI 新参数解析、`/api/authinfo`；`web/app.js` 在 CI 里跑 `node --check
 - 主题：`data-theme` + CSS 变量，三态（auto/light/dark）；运行日志背景改为 `var(--card)`，
   与任务列表一致，不再固定深色。
 - 安全中心/手机登录/备份码/二维码均为弹窗，移动端自适应。
+
+
+---
+
+## 17. 2026-12-31 后续变更（BACKUP_MODE / 干跑复选框 / 危险确认 / 刷新恢复日志）
+
+本节覆盖前文早期设计中的对应内容（previewToken 强制预览要求等已取消）：
+
+- **BACKUP_MODE**：配置文件全局键 `BACKUP_MODE=remote|local`，默认 remote；local 不经 ssh，
+  本机执行 rsync/父目录/回收站/挂载门禁，`dst` 为本地路径；见 README「配置」。
+- **Web 工具栏**：去掉独立 Dry-run / 挂载检查按钮，改为「仅干运行」「仅挂载检查」两个复选框
+  （默认不勾选、不互斥；都勾时仅干运行优先）。仅挂载检查只检查选中任务（`POST /api/jobs`
+  `{tasks, mountCheck:true}`）。
+- **危险任务**：后端不再强制 `previewToken` + `confirm`；Web 与 TUI 在正式运行危险任务时
+  弹窗确认，可取消或继续，10 秒无操作自动继续；不自动补干跑。TUI 的调试确认改为单次汇总确认。
+- **刷新恢复**：页面加载先静默 `GET /api/state`（成功则免登录进入）；若存在运行中 job，
+  `EventSource('/api/events?since=<job.startSeq>')` 重放当前任务事件并自动滚动日志。
+  `jobSnapshot.startSeq` 记录任务 `job_state=running` 事件序号，log/task/result/summary 事件携带 `jobId`。
+  环形缓冲 2500 条，溢出时发 `reset` 并提示“部分早期日志已丢失”。

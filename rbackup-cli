@@ -1,7 +1,7 @@
 #!/bin/bash
 # ============================================================
 # 远程备份核心脚本 - 基于 rsync + ssh 的多任务备份工具
-# 支持远端挂载门禁（gocryptfs 等）
+# 支持远程（ssh）/ 本地备份模式与挂载门禁（gocryptfs 等）
 # 用法：./rbackup-cli [选项]
 # ============================================================
 
@@ -96,6 +96,7 @@ FORCE_MODE=0
 CHECK_MOUNT_ONLY=0
 NO_MOUNT_CHECK=0
 HOST="$DEFAULT_HOST"
+BACKUP_MODE="remote"
 SSH_PORT="$DEFAULT_SSH_PORT"
 SSH_USER="$DEFAULT_SSH_USER"
 SSH_KEY="$DEFAULT_SSH_KEY"
@@ -292,7 +293,7 @@ while true; do
             cat <<EOF
 用法: $0 [选项]
 
-核心备份脚本，ssh 模式，支持远端挂载门禁。
+核心备份脚本，支持 remote（ssh）/ local 两种备份模式，支持挂载门禁。
 
 选项:
   -C, --config <文件>     指定配置文件（默认脚本同目录 config.ini）
@@ -315,7 +316,7 @@ while true; do
 
 挂载门禁:
   --check-mount           只做挂载检查，不实际同步
-  --no-mount-check        跳过远端挂载门禁（危险）
+  --no-mount-check        跳过挂载门禁（危险）
 
 通用:
   --force                 跳过所有交互确认（慎用）
@@ -326,11 +327,12 @@ while true; do
   - 未指定任务选择选项（-A/-T/--task）时，默认自动 dry-run 所有任务。
   - 未挂载/已挂载的处理由 MOUNT_POLICY 决定: skip(默认) / fail / ignore。
   - src 末尾带 / 表示同步目录内容；不带 / 表示同步目录本身。
-  - 删除模式下，远端 .deleted_files 回收站会被 --exclude 排除。
+  - 删除模式下，目标端 .deleted_files 回收站会被 --exclude 排除。
   - 非交互环境下交互确认自动跳过，但 remove_source 未用 --force 会报错退出。
 
 配置文件（config.ini）全局键:
-  HOST        远端主机（默认 localhost）
+  BACKUP_MODE 备份模式: remote（默认，经 ssh 备份到 HOST）/ local（本机 rsync，不用 ssh）
+  HOST        远端主机（仅 remote 模式使用，默认 localhost）
   SSH_PORT    SSH 端口（默认 22）
   SSH_USER    SSH 用户名（默认 admin）
   SSH_KEY     SSH 私钥路径（默认 ~/.ssh/id_ed25519）
@@ -412,6 +414,7 @@ while IFS= read -r line || [ -n "$line" ]; do
         else
             case "$key" in
                 HOST)                   HOST="$value" ;;
+                BACKUP_MODE)            BACKUP_MODE="$value" ;;
                 SSH_PORT)               SSH_PORT="$value" ;;
                 SSH_USER)               SSH_USER="$value" ;;
                 SSH_KEY)                SSH_KEY="$value" ;;
@@ -433,6 +436,35 @@ case "$MOUNT_POLICY" in
     *) echo "警告：MOUNT_POLICY='$MOUNT_POLICY' 无效，重置为 skip" >&2; MOUNT_POLICY="skip" ;;
 esac
 
+BACKUP_MODE="$(printf '%s' "${BACKUP_MODE:-remote}" | tr '[:upper:]' '[:lower:]')"
+case "$BACKUP_MODE" in
+    remote|local) ;;
+    *) echo "警告：BACKUP_MODE='$BACKUP_MODE' 无效，重置为 remote" >&2; BACKUP_MODE="remote" ;;
+esac
+
+# local 模式不允许 user@host:path 形式的远端 dst，避免被 rsync 当作远端路径
+if [ "$BACKUP_MODE" = "local" ]; then
+    for task_name in "${TASK_NAMES[@]}"; do
+        dst_val="${TASK_DST[$task_name]:-}"
+        case "$dst_val" in
+            *@*:*)
+                echo "错误：任务 '$task_name' 的 dst '$dst_val' 是远程地址，但 BACKUP_MODE=local。" >&2
+                echo "      请改用本地路径，或把 BACKUP_MODE 设为 remote。" >&2
+                exit 2
+                ;;
+        esac
+    done
+    if [ -n "$TEMP_DST" ]; then
+        case "$TEMP_DST" in
+            *@*:*)
+                echo "错误：临时任务的 dst '$TEMP_DST' 是远程地址，但 BACKUP_MODE=local。" >&2
+                echo "      请改用本地路径，或把 BACKUP_MODE 设为 remote。" >&2
+                exit 2
+                ;;
+        esac
+    fi
+fi
+
 # ---------- 配置校验：require_mounted / require_unmounted 互斥 ----------
 for task_name in "${TASK_NAMES[@]}"; do
     rm_val="${TASK_REQUIRE_MOUNTED[$task_name]:-}"
@@ -447,7 +479,10 @@ done
 # ---------- 列表模式 ----------
 if [ $LIST_MODE -eq 1 ]; then
     echo "配置文件: $CONFIG_FILE"
-    echo "远程主机: ${SSH_USER}@${HOST}:${SSH_PORT}"
+    echo "备份模式: BACKUP_MODE=$BACKUP_MODE"
+    if [ "$BACKUP_MODE" = "remote" ]; then
+        echo "远程主机: ${SSH_USER}@${HOST}:${SSH_PORT}"
+    fi
     echo "挂载策略: MOUNT_POLICY=$MOUNT_POLICY"
     echo ""
     if [ ${#TASK_NAMES[@]} -eq 0 ]; then
@@ -673,10 +708,128 @@ remote_mount_check2() {
     fi
 }
 
+local_mount_check2() {
+    local mode="$1"
+    local path="$2"
+    local want_fstype="${3:-}"
+
+    if [ ! -e "$path" ]; then
+        if [ "$mode" = "unmounted" ]; then
+            echo "路径不存在（视为未挂载）"
+            return 0
+        else
+            echo "__NO_PATH__"
+            return 1
+        fi
+    fi
+
+    local real_path info
+    real_path="$(realpath -m "$path" 2>/dev/null || echo "$path")"
+    info="$(findmnt -rn -T "$real_path" -o TARGET,FSTYPE 2>/dev/null)"
+    if [ -z "$info" ]; then
+        echo "__EMPTY__"
+        return 2
+    fi
+    local real_tgt fstype
+    real_tgt="$(printf '%s\n' "$info" | awk 'NR==1{print $1}')"
+    fstype="$(printf '%s\n' "$info" | awk 'NR==1{print $2}')"
+    real_tgt="$(realpath -m "$real_tgt" 2>/dev/null || echo "$real_tgt")"
+
+    if [ "$mode" = "mounted" ]; then
+        if [ "$real_tgt" != "$real_path" ]; then
+            echo "__UNMOUNTED__ tgt=$real_tgt fstype=$fstype"
+            return 1
+        fi
+        if [ -n "$want_fstype" ]; then
+            case "$fstype" in
+                *"$want_fstype"*) ;;
+                *)
+                    echo "__WRONG_FSTYPE__ got=$fstype want=$want_fstype"
+                    return 1
+                    ;;
+            esac
+        fi
+        echo "$fstype"
+        return 0
+    else
+        if [ "$real_tgt" = "$real_path" ]; then
+            echo "__MOUNTED__ fstype=$fstype"
+            return 1
+        fi
+        echo "未挂载（最近挂载点 $real_tgt，fstype=$fstype）"
+        return 0
+    fi
+}
+
+print_local_mount_fail_hint() {
+    local mode="$1"
+    local path="$2"
+    local diag="$3"
+    local check_cmd="realpath -m '$path' && findmnt -rn -T \$(realpath -m '$path') -o TARGET,FSTYPE"
+
+    case "$diag" in
+        __UNMOUNTED__*)
+            {
+                echo "  本机挂载: [FAIL] $path 未挂载"
+                echo "            期望状态: 已挂载"
+                echo "            实际状态: ${diag#__UNMOUNTED__ }"
+                echo "            → 目标不是挂载点，已拒绝"
+                echo ""
+                echo "            排查命令（当前主机执行）："
+                echo "              $check_cmd"
+            } | tee -a "$LOG_FILE"
+            ;;
+        __WRONG_FSTYPE__*)
+            {
+                echo "  本机挂载: [FAIL] $path 已挂载，但文件系统类型不匹配"
+                echo "            实际状态: ${diag#__WRONG_FSTYPE__ }"
+                echo "            → 目标挂载的不是期望的文件系统，已拒绝"
+                echo ""
+                echo "            排查命令（当前主机执行）："
+                echo "              $check_cmd"
+            } | tee -a "$LOG_FILE"
+            ;;
+        __NO_PATH__)
+            {
+                echo "  本机挂载: [FAIL] $path 不存在"
+                echo "            期望状态: 已挂载"
+                echo "            → 目标路径不存在，无法作为挂载点，已拒绝"
+                echo ""
+                echo "            排查命令（当前主机执行）："
+                echo "              ls -ld '$path'"
+            } | tee -a "$LOG_FILE"
+            ;;
+        __MOUNTED__*)
+            {
+                echo "  本机挂载: [FAIL] $path 已挂载"
+                echo "            期望状态: 未挂载"
+                echo "            实际状态: ${diag#__MOUNTED__ }"
+                echo "            → 已拒绝同步（请先卸载后再执行）"
+                echo ""
+                echo "            排查命令（当前主机执行）："
+                echo "              $check_cmd"
+                echo ""
+                echo "            卸载建议：systemctl stop <mount-unit> 或 fusermount3 -u \$(realpath -m '$path')"
+                echo "            注意：不要使用 fusermount -z（lazy unmount）。"
+            } | tee -a "$LOG_FILE"
+            ;;
+        *)
+            {
+                echo "  本机挂载: [FAIL] $path 检查失败"
+                echo "            详情: $diag"
+            } | tee -a "$LOG_FILE"
+            ;;
+    esac
+}
+
 print_mount_fail_hint() {
     local mode="$1"
     local path="$2"
     local diag="$3"
+    if [ "$BACKUP_MODE" = "local" ]; then
+        print_local_mount_fail_hint "$mode" "$path" "$diag"
+        return 0
+    fi
     local ssh_prefix="ssh -p ${SSH_PORT} -i ${SSH_KEY} ${SSH_USER}@${HOST}"
 
     case "$diag" in
@@ -849,17 +1002,26 @@ do_backup() {
     if [ -n "$gate_mode" ]; then
         local check_path="$mount_point"
         [ -z "$check_path" ] && check_path="$dst"
+        if [ "$BACKUP_MODE" = "local" ]; then
+            check_path="$(expand_local_path "$check_path")"
+        fi
 
         local mount_info=""
         local mount_rc=0
-        mount_info=$(remote_mount_check2 "$gate_mode" "$check_path" "$mount_fstype") || mount_rc=$?
+        if [ "$BACKUP_MODE" = "local" ]; then
+            mount_info=$(local_mount_check2 "$gate_mode" "$check_path" "$mount_fstype") || mount_rc=$?
+        else
+            mount_info=$(remote_mount_check2 "$gate_mode" "$check_path" "$mount_fstype") || mount_rc=$?
+        fi
+        local mount_label="远端挂载"
+        if [ "$BACKUP_MODE" = "local" ]; then mount_label="本机挂载"; fi
 
         case $mount_rc in
             0)
                 if [ "$gate_mode" = "mounted" ]; then
-                    mount_status="  远端挂载: [OK] $check_path 已挂载 ($mount_info)"
+                    mount_status="  ${mount_label}: [OK] $check_path 已挂载 ($mount_info)"
                 else
-                    mount_status="  远端挂载: [OK] $check_path $mount_info"
+                    mount_status="  ${mount_label}: [OK] $check_path $mount_info"
                 fi
                 ;;
             1)
@@ -903,24 +1065,16 @@ do_backup() {
         return 0
     fi
 
-    # ---------- 远端父目录检查 ----------
+    # ---------- 目标父目录检查（remote 经 ssh / local 本机） ----------
     local remote_dst="$dst"
     local parent_dir
     parent_dir="$(dirname "$remote_dst")"
 
-    if ! ssh -p "$SSH_PORT" -i "$SSH_KEY" "${SSH_USER}@${HOST}" "test -d '$parent_dir'" 2>/dev/null; then
-        echo "[$(date '+%Y-%m-%d %H:%M:%S')] 错误：远程父目录 '$parent_dir' 不存在，无法创建目标目录 '$remote_dst'。" | tee -a "$LOG_FILE"
-        local t_now
-        t_now=$(date +%s)
-        local dur_ms=$(( (t_now - t_start) * 1000 ))
-        LAST_STATS_RESULT="failed"
-        write_stats_task "$task_name" "failed" "$dur_ms" 0 0 0 0 0 0 0 0
-        return 1
-    fi
-
-    if [ $DRY_RUN -eq 0 ] && [ $AUTO_DRY -eq 0 ]; then
-        if ! ssh -p "$SSH_PORT" -i "$SSH_KEY" "${SSH_USER}@${HOST}" "mkdir -p '$remote_dst'" 2>&1 | tee -a "$LOG_FILE"; then
-            echo "[$(date '+%Y-%m-%d %H:%M:%S')] 错误：无法创建远程目标目录 '$remote_dst'" | tee -a "$LOG_FILE"
+    if [ "$BACKUP_MODE" = "local" ]; then
+        remote_dst="$(expand_local_path "$remote_dst")"
+        parent_dir="$(dirname "$remote_dst")"
+        if [ ! -d "$parent_dir" ]; then
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] 错误：本机父目录 '$parent_dir' 不存在，无法创建目标目录 '$remote_dst'。" | tee -a "$LOG_FILE"
             local t_now
             t_now=$(date +%s)
             local dur_ms=$(( (t_now - t_start) * 1000 ))
@@ -928,16 +1082,57 @@ do_backup() {
             write_stats_task "$task_name" "failed" "$dur_ms" 0 0 0 0 0 0 0 0
             return 1
         fi
+        if [ $DRY_RUN -eq 0 ] && [ $AUTO_DRY -eq 0 ]; then
+            if ! mkdir -p "$remote_dst" 2>&1 | tee -a "$LOG_FILE"; then
+                echo "[$(date '+%Y-%m-%d %H:%M:%S')] 错误：无法创建本机目标目录 '$remote_dst'" | tee -a "$LOG_FILE"
+                local t_now
+                t_now=$(date +%s)
+                local dur_ms=$(( (t_now - t_start) * 1000 ))
+                LAST_STATS_RESULT="failed"
+                write_stats_task "$task_name" "failed" "$dur_ms" 0 0 0 0 0 0 0 0
+                return 1
+            fi
+        else
+            echo "[DRY-RUN] 跳过创建本机目标目录 '$remote_dst'（仅预览）" | tee -a "$LOG_FILE"
+        fi
     else
-        echo "[DRY-RUN] 跳过创建目标目录 '$remote_dst'（仅预览）" | tee -a "$LOG_FILE"
+        if ! ssh -p "$SSH_PORT" -i "$SSH_KEY" "${SSH_USER}@${HOST}" "test -d '$parent_dir'" 2>/dev/null; then
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] 错误：远程父目录 '$parent_dir' 不存在，无法创建目标目录 '$remote_dst'。" | tee -a "$LOG_FILE"
+            local t_now
+            t_now=$(date +%s)
+            local dur_ms=$(( (t_now - t_start) * 1000 ))
+            LAST_STATS_RESULT="failed"
+            write_stats_task "$task_name" "failed" "$dur_ms" 0 0 0 0 0 0 0 0
+            return 1
+        fi
+
+        if [ $DRY_RUN -eq 0 ] && [ $AUTO_DRY -eq 0 ]; then
+            if ! ssh -p "$SSH_PORT" -i "$SSH_KEY" "${SSH_USER}@${HOST}" "mkdir -p '$remote_dst'" 2>&1 | tee -a "$LOG_FILE"; then
+                echo "[$(date '+%Y-%m-%d %H:%M:%S')] 错误：无法创建远程目标目录 '$remote_dst'" | tee -a "$LOG_FILE"
+                local t_now
+                t_now=$(date +%s)
+                local dur_ms=$(( (t_now - t_start) * 1000 ))
+                LAST_STATS_RESULT="failed"
+                write_stats_task "$task_name" "failed" "$dur_ms" 0 0 0 0 0 0 0 0
+                return 1
+            fi
+        else
+            echo "[DRY-RUN] 跳过创建目标目录 '$remote_dst'（仅预览）" | tee -a "$LOG_FILE"
+        fi
     fi
 
-    local full_dst="$dst"
-    if ! contains_host "$full_dst"; then
-        full_dst="${SSH_USER}@${HOST}:${full_dst}"
-    fi
+    local full_dst
     local remote_path
-    remote_path="${full_dst#*:}"
+    if [ "$BACKUP_MODE" = "local" ]; then
+        full_dst="$remote_dst"
+        remote_path="$remote_dst"
+    else
+        full_dst="$dst"
+        if ! contains_host "$full_dst"; then
+            full_dst="${SSH_USER}@${HOST}:${full_dst}"
+        fi
+        remote_path="${full_dst#*:}"
+    fi
 
     local delete_opts=""
     local recycle_bin=""
@@ -955,7 +1150,7 @@ do_backup() {
 
     local rsync_opts="--progress --stats"
     [ -n "$GLOBAL_OPTS" ] && rsync_opts="$rsync_opts $GLOBAL_OPTS"
-    if [ $ENABLE_RSYNC_PATH -eq 1 ] && [ -n "$RSYNC_PATH" ]; then
+    if [ "$BACKUP_MODE" != "local" ] && [ $ENABLE_RSYNC_PATH -eq 1 ] && [ -n "$RSYNC_PATH" ]; then
         rsync_opts="$rsync_opts --rsync-path=\"$RSYNC_PATH\""
     fi
     [ -n "$opts" ] && rsync_opts="$rsync_opts $opts"
@@ -965,7 +1160,12 @@ do_backup() {
     local ssh_cmd="ssh -p ${SSH_PORT} -i ${SSH_KEY}"
     local ts
     ts="$(date +%s)"
-    local cmd="rsync $rsync_opts --suffix=\"_${ts}\" -e \"$ssh_cmd\" \"$src\" \"$full_dst\""
+    local cmd
+    if [ "$BACKUP_MODE" = "local" ]; then
+        cmd="rsync $rsync_opts --suffix=\"_${ts}\" \"$src\" \"$full_dst\""
+    else
+        cmd="rsync $rsync_opts --suffix=\"_${ts}\" -e \"$ssh_cmd\" \"$src\" \"$full_dst\""
+    fi
 
     echo "$SEP80" | tee -a "$LOG_FILE"
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] 任务: $task_name" | tee -a "$LOG_FILE"
@@ -988,8 +1188,11 @@ do_backup() {
     else
         echo "  源端删除: 未启用" | tee -a "$LOG_FILE"
     fi
-    if [ $ENABLE_RSYNC_PATH -eq 1 ] && [ -n "$RSYNC_PATH" ]; then
+    if [ "$BACKUP_MODE" != "local" ] && [ $ENABLE_RSYNC_PATH -eq 1 ] && [ -n "$RSYNC_PATH" ]; then
         echo "  提权命令: $RSYNC_PATH" | tee -a "$LOG_FILE"
+    fi
+    if [ "$BACKUP_MODE" = "local" ] && [ $ENABLE_RSYNC_PATH -eq 1 ]; then
+        echo "  提示: local 模式忽略 --sudo/RSYNC_PATH" | tee -a "$LOG_FILE"
     fi
 
     if [ $DRY_RUN -eq 1 ] || [ $AUTO_DRY -eq 1 ]; then
@@ -1012,15 +1215,27 @@ do_backup() {
     fi
 
     if [ "$delete_flag" = "yes" ]; then
-        local mkdir_cmd="mkdir -p \"${recycle_bin}\""
-        if ! ssh -p "$SSH_PORT" -i "$SSH_KEY" "${SSH_USER}@${HOST}" "$mkdir_cmd" 2>/dev/null; then
-            echo "错误：无法在远程创建回收站目录 ${recycle_bin}" | tee -a "$LOG_FILE"
-            local t_now
-            t_now=$(date +%s)
-            local dur_ms=$(( (t_now - t_start) * 1000 ))
-            LAST_STATS_RESULT="failed"
-            write_stats_task "$task_name" "failed" "$dur_ms" 0 0 0 0 0 0 0 0
-            return 1
+        if [ "$BACKUP_MODE" = "local" ]; then
+            if ! mkdir -p "$recycle_bin" 2>/dev/null; then
+                echo "错误：无法在本机创建回收站目录 ${recycle_bin}" | tee -a "$LOG_FILE"
+                local t_now
+                t_now=$(date +%s)
+                local dur_ms=$(( (t_now - t_start) * 1000 ))
+                LAST_STATS_RESULT="failed"
+                write_stats_task "$task_name" "failed" "$dur_ms" 0 0 0 0 0 0 0 0
+                return 1
+            fi
+        else
+            local mkdir_cmd="mkdir -p \"${recycle_bin}\""
+            if ! ssh -p "$SSH_PORT" -i "$SSH_KEY" "${SSH_USER}@${HOST}" "$mkdir_cmd" 2>/dev/null; then
+                echo "错误：无法在远程创建回收站目录 ${recycle_bin}" | tee -a "$LOG_FILE"
+                local t_now
+                t_now=$(date +%s)
+                local dur_ms=$(( (t_now - t_start) * 1000 ))
+                LAST_STATS_RESULT="failed"
+                write_stats_task "$task_name" "failed" "$dur_ms" 0 0 0 0 0 0 0 0
+                return 1
+            fi
         fi
     fi
 
@@ -1138,7 +1353,10 @@ echo "$SEP80" | tee -a "$LOG_FILE"
 echo "[$(date '+%Y-%m-%d %H:%M:%S')] 备份脚本启动 (PID: $$)" | tee -a "$LOG_FILE"
 echo "脚本路径: $SCRIPT_PATH" | tee -a "$LOG_FILE"
 echo "配置文件: $CONFIG_FILE" | tee -a "$LOG_FILE"
-echo "远程主机: ${SSH_USER}@${HOST}:${SSH_PORT}" | tee -a "$LOG_FILE"
+echo "备份模式: $BACKUP_MODE" | tee -a "$LOG_FILE"
+if [ "$BACKUP_MODE" = "remote" ]; then
+    echo "远程主机: ${SSH_USER}@${HOST}:${SSH_PORT}" | tee -a "$LOG_FILE"
+fi
 echo "统计文件: $STATS_FILE" | tee -a "$LOG_FILE"
 
 if [ $NO_MOUNT_CHECK -eq 1 ]; then
@@ -1173,8 +1391,10 @@ else
         echo "任务选择: 全部 (默认)" | tee -a "$LOG_FILE"
     fi
 fi
-if [ $ENABLE_RSYNC_PATH -eq 1 ] && [ -n "$RSYNC_PATH" ]; then
+if [ "$BACKUP_MODE" != "local" ] && [ $ENABLE_RSYNC_PATH -eq 1 ] && [ -n "$RSYNC_PATH" ]; then
     echo "提权已启用: $RSYNC_PATH" | tee -a "$LOG_FILE"
+elif [ "$BACKUP_MODE" = "local" ] && [ $ENABLE_RSYNC_PATH -eq 1 ]; then
+    echo "提示: local 模式忽略 --sudo/RSYNC_PATH" | tee -a "$LOG_FILE"
 fi
 if [ $FORCE_MODE -eq 1 ]; then
     echo "强制模式: 已启用（跳过所有交互确认）" | tee -a "$LOG_FILE"

@@ -194,8 +194,11 @@ func StreamTask(ctx context.Context, scriptPath, configPath, taskName string, on
 	return streamExec(ctx, scriptPath, args, taskName, onLine)
 }
 
-func StreamCheckMount(ctx context.Context, scriptPath, configPath string, onLine func(string)) *TaskResult {
+func StreamCheckMount(ctx context.Context, scriptPath, configPath string, names []string, onLine func(string)) *TaskResult {
 	args := []string{"--config", adaptBashPath(configPath), "--check-mount"}
+	for _, n := range names {
+		args = append(args, "--task", n)
+	}
 	return streamExec(ctx, scriptPath, args, "__check_mount__", onLine)
 }
 

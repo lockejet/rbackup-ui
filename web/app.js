@@ -18,8 +18,9 @@ const I18N = {
     'login.err.totpFormat': '请输入 6 位动态码或 10 位备份码',
     'lang.title': '切换语言', 'theme.title': '切换主题（自动/亮/暗）',
     'info.remote': '远端', 'info.policy': '门禁策略', 'info.script': '脚本', 'info.logDir': '日志目录',
-    'tasks.title': '任务列表', 'tasks.selectAll': '全选', 'tasks.run': '运行选中', 'tasks.dryRun': 'Dry-run 预览',
-    'tasks.mountCheck': '挂载检查', 'tasks.cancel': '取消运行',
+    'info.mode': '模式', 'info.modeLocal': '本地', 'info.modeRemote': '远程',
+    'tasks.title': '任务列表', 'tasks.selectAll': '全选', 'tasks.run': '运行选中', 'tasks.dryOnly': '仅干运行',
+    'tasks.mountOnly': '仅挂载检查', 'tasks.cancel': '取消运行',
     'tasks.colName': '任务名', 'tasks.colSrc': '源', 'tasks.colDst': '目标', 'tasks.colGate': '门禁', 'tasks.colDanger': '危险',
     'tasks.empty': '配置中没有任务，或配置加载失败。',
     'tasks.gate.require_mounted': '需已挂载', 'tasks.gate.require_unmounted': '需未挂载', 'tasks.gate.none': '—',
@@ -28,9 +29,10 @@ const I18N = {
     'job.idle': '空闲', 'job.running': '运行中', 'job.canceling': '取消中', 'job.done': '完成', 'job.canceled': '已取消', 'job.failed': '失败',
     'stats.waiting': '等待任务…', 'stats.tasks': '任务', 'stats.files': '文件', 'stats.totalSize': '总大小',
     'stats.data': '数据', 'stats.rate': '速率',
-    'confirm.title': '确认执行', 'confirm.ok': '确认执行',
-    'confirm.dangerIntro': '以下任务包含删除类操作，Dry-run 预览已成功：',
-    'confirm.dangerNote': '确认后将立即执行，操作不可撤销。',
+    'confirm.title': '危险操作确认', 'confirm.ok': '确认执行', 'confirm.continue': '继续执行',
+    'confirm.dangerIntro': '以下任务包含删除类操作：',
+    'confirm.dangerNote': '继续后将立即执行，取消将放弃本次操作。',
+    'confirm.countdown': '将在 {n} 秒后自动继续执行（可取消）',
     'common.cancel': '取消', 'common.confirm': '确认', 'common.done': '完成', 'common.close': '关闭',
     'sec.title': '安全',
     'sec.status.off': '服务端未启用 2FA 策略（启动参数需加 --web-2fa totp）。',
@@ -50,9 +52,8 @@ const I18N = {
     'phone.err': '生成链接失败',
     'banner.configFail': '配置加载失败：', 'banner.sse': '与服务器的连接中断，正在自动重连…',
     'banner.readonly': '当前为只读模式', 'banner.pickTask': '请先选择任务',
-    'banner.previewRequired': '危险任务的预览已失效，已自动重新执行 Dry-run 预览…',
-    'banner.needPreview': '选中的任务包含危险操作，先执行 Dry-run 预览…',
     'banner.sessionExpired': '会话已失效，请重新登录', 'banner.fail': '操作失败',
+    'banner.logTruncated': '部分早期运行日志已丢失，仅显示最近的日志。',
     'banner.2faOff': '当前未启用两步验证（2FA）。启用后登录更安全，建议现在设置。',
     'banner.2faEnable': '立即启用', 'banner.2faLater': '稍后',
     'toast.copied': '已复制',
@@ -78,8 +79,9 @@ const I18N = {
     'login.err.totpFormat': 'Enter a 6-digit code or a 10-character backup code',
     'lang.title': 'Switch language', 'theme.title': 'Switch theme (auto/light/dark)',
     'info.remote': 'Remote', 'info.policy': 'Mount policy', 'info.script': 'Script', 'info.logDir': 'Log dir',
-    'tasks.title': 'Tasks', 'tasks.selectAll': 'Select all', 'tasks.run': 'Run selected', 'tasks.dryRun': 'Dry-run preview',
-    'tasks.mountCheck': 'Mount check', 'tasks.cancel': 'Cancel run',
+    'info.mode': 'Mode', 'info.modeLocal': 'Local', 'info.modeRemote': 'Remote',
+    'tasks.title': 'Tasks', 'tasks.selectAll': 'Select all', 'tasks.run': 'Run selected', 'tasks.dryOnly': 'Dry run only',
+    'tasks.mountOnly': 'Mount check only', 'tasks.cancel': 'Cancel run',
     'tasks.colName': 'Task', 'tasks.colSrc': 'Source', 'tasks.colDst': 'Destination', 'tasks.colGate': 'Gate', 'tasks.colDanger': 'Danger',
     'tasks.empty': 'No tasks found, or the config failed to load.',
     'tasks.gate.require_mounted': 'must be mounted', 'tasks.gate.require_unmounted': 'must be unmounted', 'tasks.gate.none': '—',
@@ -88,9 +90,10 @@ const I18N = {
     'job.idle': 'Idle', 'job.running': 'Running', 'job.canceling': 'Canceling', 'job.done': 'Done', 'job.canceled': 'Canceled', 'job.failed': 'Failed',
     'stats.waiting': 'Waiting for tasks…', 'stats.tasks': 'Tasks', 'stats.files': 'Files', 'stats.totalSize': 'Total size',
     'stats.data': 'Data', 'stats.rate': 'Rate',
-    'confirm.title': 'Confirm run', 'confirm.ok': 'Run now',
-    'confirm.dangerIntro': 'Selected tasks contain destructive operations. Dry-run preview succeeded:',
-    'confirm.dangerNote': 'They will run immediately and cannot be undone.',
+    'confirm.title': 'Dangerous operation', 'confirm.ok': 'Run now', 'confirm.continue': 'Continue',
+    'confirm.dangerIntro': 'Selected tasks contain destructive operations:',
+    'confirm.dangerNote': 'They will run immediately. Cancel aborts this operation.',
+    'confirm.countdown': 'Auto-continue in {n}s (cancel to abort)',
     'common.cancel': 'Cancel', 'common.confirm': 'Confirm', 'common.done': 'Done', 'common.close': 'Close',
     'sec.title': 'Security',
     'sec.status.off': '2FA policy is disabled on the server (start with --web-2fa totp).',
@@ -110,9 +113,8 @@ const I18N = {
     'phone.err': 'Failed to create link',
     'banner.configFail': 'Config failed to load: ', 'banner.sse': 'Connection to server lost, reconnecting…',
     'banner.readonly': 'Read-only mode', 'banner.pickTask': 'Select at least one task',
-    'banner.previewRequired': 'Preview expired; re-running Dry-run preview…',
-    'banner.needPreview': 'Selection contains destructive operations; running Dry-run preview first…',
     'banner.sessionExpired': 'Session expired, please sign in again', 'banner.fail': 'Operation failed',
+    'banner.logTruncated': 'Some early log lines were lost; showing the most recent output.',
     'banner.2faOff': 'Two-factor authentication (2FA) is not enabled. Enable it now for better security.',
     'banner.2faEnable': 'Enable now', 'banner.2faLater': 'Later',
     'toast.copied': 'Copied',
@@ -174,11 +176,12 @@ function toggleLang() { setLang(S.lang === 'zh' ? 'en' : 'zh'); }
 const S = {
   csrf: '', version: '', readOnly: false, tokenFree: false, lang: 'zh',
   config: {}, tasks: [], selected: new Set(), job: null, lastJob: null,
-  previewToken: '', pendingConfirmAfterPreview: false, es: null, paused: false, stats: null,
+  es: null, paused: false, stats: null,
   auth: { methods: [], totp: false, readOnly: false, version: '' },
   hasToken: false, hasPassword: false, mode: 'token', step: 'login',
   twofa: null, setup: null, verifyAction: '', backupCodes: [],
   phone: null, phoneTimer: null, enable2faDismissed: false,
+  confirmTimer: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -337,7 +340,7 @@ function enterApp(r) {
   S.readOnly = !!r.readOnly;
   S.tokenFree = !!r.tokenFree;
   showApp();
-  loadState().then(() => { check2FAState(); connectSSE(); }).catch(handleError);
+  loadState().then(() => { check2FAState(); connectSSEForJob(); }).catch(handleError);
 }
 
 $('loginForm').addEventListener('submit', async (ev) => {
@@ -387,7 +390,7 @@ $('logoutBtn').addEventListener('click', async () => {
   S.csrf = '';
   S.selected = new Set();
   showLogin();
-  renderLoginForm();
+  await fetchAuthInfo();
 });
 
 /* 手机扫码登录：URL 形如 /#t=<一次性 token> */
@@ -438,8 +441,7 @@ $('enable2faLater').addEventListener('click', () => {
 
 /* ==================== 状态渲染 ==================== */
 
-async function loadState() {
-  const s = await api('GET', '/api/state');
+function applyState(s) {
   S.version = s.version || S.version;
   S.readOnly = !!s.readOnly;
   if (s.csrf) S.csrf = s.csrf;
@@ -449,11 +451,29 @@ async function loadState() {
   S.lastJob = s.lastJob || null;
   const known = new Set(S.tasks.map((t2) => t2.name));
   S.selected = new Set([...S.selected].filter((n) => known.has(n)));
-  if (s.lastJob && s.lastJob.kind === 'dryrun' && s.lastJob.state === 'done' && s.lastJob.previewToken) {
-    S.previewToken = s.lastJob.previewToken;
-  }
   renderAll();
   if (s.configError) showBanner(t('banner.configFail') + s.configError); else hideBanner();
+}
+
+async function loadState() {
+  const s = await api('GET', '/api/state');
+  applyState(s);
+  return s;
+}
+
+async function tryRestoreSession() {
+  try {
+    const s = await api('GET', '/api/state');
+    if (!s || !s.csrf) return false;
+    S.csrf = s.csrf;
+    showApp();
+    applyState(s);
+    check2FAState();
+    connectSSEForJob();
+    return true;
+  } catch (e) {
+    return false;
+  }
 }
 
 function renderAll() {
@@ -473,12 +493,18 @@ function renderMeta() {
 
 function renderInfo() {
   const c = S.config || {};
+  const isLocal = (c.mode || 'remote') === 'local';
   const items = [
-    [t('info.remote'), (c.sshUser || '') + '@' + (c.host || '') + (c.sshPort ? ':' + c.sshPort : '')],
+    [t('info.mode'), isLocal ? t('info.modeLocal') : t('info.modeRemote')],
+  ];
+  if (!isLocal) {
+    items.push([t('info.remote'), (c.sshUser || '') + '@' + (c.host || '') + (c.sshPort ? ':' + c.sshPort : '')]);
+  }
+  items.push(
     [t('info.policy'), c.policy || '-'],
     [t('info.script'), c.script || '-'],
     [t('info.logDir'), c.logDir || '-'],
-  ];
+  );
   const wrap = $('info');
   wrap.innerHTML = '';
   for (const [k, v] of items) {
@@ -568,7 +594,7 @@ function renderTasks() {
 
 function renderButtons() {
   const disabled = isBusy() || S.readOnly;
-  for (const id of ['runBtn', 'dryBtn', 'mountBtn', 'reloadBtn']) $(id).disabled = disabled;
+  for (const id of ['runBtn', 'reloadBtn', 'dryOnlyChk', 'mountOnlyChk']) $(id).disabled = disabled;
   $('selectAll').disabled = disabled;
   $('cancelBtn').classList.toggle('hidden', !isBusy() || S.readOnly);
   for (const cb of document.querySelectorAll('#taskBody input[type=checkbox], #taskCards input[type=checkbox]')) cb.disabled = disabled;
@@ -604,36 +630,43 @@ async function startJob(body) {
     renderJob();
     hideBanner();
   } catch (e) {
-    if (e.code === 'preview_required') {
-      S.previewToken = '';
-      S.pendingConfirmAfterPreview = true;
-      showBanner(t('banner.previewRequired'));
-      await startJob({ tasks: selectedNames(), dryRun: true });
-      return;
-    }
     handleError(e);
   }
 }
 
-async function runSelected(dryRun) {
+async function startMountCheck(names) {
+  await startJob({ tasks: names, mountCheck: true });
+}
+
+async function runSelected() {
   const names = selectedNames();
   if (!names.length) { showBanner(t('banner.pickTask')); return; }
   if (S.readOnly) { showBanner(t('banner.readonly')); return; }
+  const dryOnly = $('dryOnlyChk').checked;
+  const mountOnly = $('mountOnlyChk').checked;
+  if (dryOnly) {
+    // 方案 3：两个都勾时仅干运行优先（干跑本身会执行挂载门禁）
+    await startJob({ tasks: names, dryRun: true });
+    return;
+  }
+  if (mountOnly) {
+    await startMountCheck(names);
+    return;
+  }
   const danger = selectedDangerous();
-  if (!dryRun && danger.length) {
-    if (!S.previewToken) {
-      S.pendingConfirmAfterPreview = true;
-      showBanner(t('banner.needPreview'));
-      await startJob({ tasks: names, dryRun: true });
-      return;
-    }
+  if (danger.length) {
     openConfirm(names, danger);
     return;
   }
-  await startJob({ tasks: names, dryRun: !!dryRun });
+  await startJob({ tasks: names, dryRun: false });
+}
+
+function clearConfirmTimer() {
+  if (S.confirmTimer) { clearInterval(S.confirmTimer); S.confirmTimer = null; }
 }
 
 function openConfirm(names, danger) {
+  clearConfirmTimer();
   $('modalTitle').textContent = t('confirm.title');
   const body = $('modalBody');
   body.innerHTML = '';
@@ -649,27 +682,44 @@ function openConfirm(names, danger) {
   }
   body.appendChild(ul);
   const p2 = el('p', 'hint small'); p2.textContent = t('confirm.dangerNote'); body.appendChild(p2);
-  show('modal');
-  $('modalOk').onclick = async () => {
+
+  const cd = $('modalCountdown');
+  let left = 10;
+  cd.textContent = t('confirm.countdown', { n: left });
+  cd.classList.remove('hidden');
+  $('modalOk').textContent = t('confirm.continue');
+  const close = () => { clearConfirmTimer(); hide('modal'); };
+  const proceed = async () => {
+    clearConfirmTimer();
     hide('modal');
-    await startJob({ tasks: names, dryRun: false, confirm: true, previewToken: S.previewToken });
+    await startJob({ tasks: names, dryRun: false });
   };
+  $('modalOk').onclick = proceed;
+  $('modalCancel').onclick = close;
+  $('modal').onclick = (ev) => { if (ev.target === $('modal')) close(); };
+  show('modal');
+  S.confirmTimer = setInterval(() => {
+    left -= 1;
+    if (left <= 0) { proceed(); return; }
+    $('modalCountdown').textContent = t('confirm.countdown', { n: left });
+  }, 1000);
 }
 
-$('modalCancel').addEventListener('click', () => hide('modal'));
-$('modal').addEventListener('click', (ev) => { if (ev.target === $('modal')) hide('modal'); });
-
-$('runBtn').addEventListener('click', () => runSelected(false));
-$('dryBtn').addEventListener('click', () => runSelected(true));
-$('mountBtn').addEventListener('click', async () => {
-  if (S.readOnly) return;
-  try { S.job = (await api('POST', '/api/mountcheck', {})).job; renderJob(); } catch (e) { handleError(e); }
-});
+$('runBtn').addEventListener('click', () => runSelected());
 $('cancelBtn').addEventListener('click', async () => {
   if (!confirm(t('tasks.cancel') + '?')) return;
   try { S.job = (await api('POST', '/api/jobs/current/cancel', {})).job; renderJob(); } catch (e) { handleError(e); }
 });
-$('reloadBtn').addEventListener('click', () => loadState().catch(handleError));
+$('reloadBtn').addEventListener('click', async () => {
+  try {
+    await loadState();
+    if (isBusy() && S.job && S.job.startSeq) {
+      $('log').textContent = '';
+      connectSSE(S.job.startSeq);
+      revealLogOnReload();
+    }
+  } catch (e) { handleError(e); }
+});
 $('pauseBtn').addEventListener('click', () => {
   S.paused = !S.paused;
   $('pauseBtn').textContent = S.paused ? t('log.resume') : t('log.pause');
@@ -723,15 +773,6 @@ function renderStats() {
 }
 
 function onJobState(d) {
-  if (d.kind === 'dryrun' && d.state === 'done' && d.previewToken) {
-    S.previewToken = d.previewToken;
-    if (S.pendingConfirmAfterPreview) {
-      S.pendingConfirmAfterPreview = false;
-      const names = selectedNames();
-      const danger = selectedDangerous();
-      if (names.length && danger.length) openConfirm(names, danger);
-    }
-  }
   if (d.state === 'done' || d.state === 'canceled' || d.state === 'failed') {
     S.job = S.job && S.job.id === d.jobId ? Object.assign({}, S.job, { state: d.state }) : S.job;
     loadState().catch(handleError);
@@ -749,9 +790,29 @@ function onJobSummary(d) {
   renderStats();
 }
 
-function connectSSE() {
+function revealLogOnReload() {
+  const card = document.querySelector('.log');
+  if (card && window.matchMedia('(max-width: 720px)').matches) {
+    requestAnimationFrame(() => card.scrollIntoView({ block: 'start', behavior: 'smooth' }));
+  }
+  const log = $('log');
+  if (log) log.scrollTop = log.scrollHeight;
+}
+
+function connectSSEForJob() {
+  if (isBusy() && S.job && S.job.startSeq) {
+    $('log').textContent = '';
+    connectSSE(S.job.startSeq);
+    revealLogOnReload();
+  } else {
+    connectSSE();
+  }
+}
+
+function connectSSE(since) {
   if (S.es) S.es.close();
-  const es = new EventSource('/api/events');
+  const url = since ? '/api/events?since=' + encodeURIComponent(since) : '/api/events';
+  const es = new EventSource(url);
   S.es = es;
   es.onopen = () => hideBanner();
   es.onerror = () => showBanner(t('banner.sse'));
@@ -760,7 +821,10 @@ function connectSSE() {
   es.addEventListener('task_result', (e) => onTaskResult(JSON.parse(e.data)));
   es.addEventListener('job_state', (e) => onJobState(JSON.parse(e.data)));
   es.addEventListener('job_summary', (e) => onJobSummary(JSON.parse(e.data)));
-  es.addEventListener('reset', () => loadState().catch(handleError));
+  es.addEventListener('reset', () => {
+    loadState().catch(handleError);
+    if (isBusy()) showBanner(t('banner.logTruncated'));
+  });
 }
 
 /* ==================== 安全中心（2FA 自助管理） ==================== */
@@ -948,5 +1012,8 @@ $('phoneModal').addEventListener('click', (ev) => { if (ev.target === $('phoneMo
   $('loginLangBtn').addEventListener('click', toggleLang);
 
   const fromPhone = await maybePhoneLogin();
-  if (!fromPhone) await fetchAuthInfo();
+  if (fromPhone) return;
+  await fetchAuthInfo();
+  const restored = await tryRestoreSession();
+  if (!restored) showLogin();
 })();
