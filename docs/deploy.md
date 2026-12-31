@@ -51,6 +51,24 @@ openssl rand -base64 32 > ~/.config/rbackup-ui/web.token
 chmod 600 ~/.config/rbackup-ui/web.token ~/.config/rbackup-ui/web.passwd
 ```
 
+### 认证模式（安装时选择）
+
+安装器默认 `--service-auth auto`：按 `~/.config/rbackup-ui/` 里实际存在的
+`web.passwd` / `web.totp` / `web.token` 自动补齐 unit 参数（无密码且无 token 时自动生成 token）。
+要固定模式可用 `--service-auth`：
+
+```sh
+# 例：只允许密码登录（即使目录里残留 web.token 也不会启用 token）
+curl -fsSL .../install.sh | sudo bash -s -- --system --service-auth password
+# 例：密码 + TOTP，secret 首次登录后在 Web「安全」页扫码绑定
+curl -fsSL .../install.sh | sudo bash -s -- --system --service-auth password+totp
+# 可选值：auto | token | password | password+totp | token+password | token+password+totp | none
+```
+
+显式模式会写入 `~/.config/rbackup-ui/service-auth` 并在重跑安装器时沿用；
+`--service-auth auto` 清除该记录并恢复自动探测。TOTP 依赖密码（没有 `web.passwd` 会中止安装并提示）。
+`none` 仅监听 loopback，明确选择才生效。
+
 ## 3. systemd（单一进程来源，安装器已默认配置）
 
 安装器默认已经完成这一步。**跳过本节**即可；只在需要自定义单元时手工处理。

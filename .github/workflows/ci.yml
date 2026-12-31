@@ -128,6 +128,7 @@ jobs:
         run: |
           set -euo pipefail
           for f in rbackup-cli install.sh \
+                   tools/test-install-service.sh \
                    integrations/lazyrsync/rbackup-gate.sh \
                    integrations/lazyrsync/test-gate.sh; do
             bash -n "$f"
@@ -185,6 +186,9 @@ jobs:
             echo "✗ 不存在的版本竟然安装成功"; exit 1
           fi
           echo "✓ 不存在的版本被正确拒绝"
+
+      - name: 安装器 --service-auth 自测
+        run: bash tools/test-install-service.sh
 
       - name: README 目录链接校验
         run: |

@@ -19,6 +19,7 @@ rbackup-cli 的终端用户界面（TUI），用于管理和执行多任务 rsyn
   - [顶部信息](#顶部信息)
 - [安装](#安装)
   - [方式一：懒人模式（不需要源码，不需要 Go）](#方式一懒人模式不需要源码不需要-go)
+  - [服务认证模式（--service-auth）](#服务认证模式--service-auth)
   - [方式二：git clone 模式（不需要 Go）](#方式二git-clone-模式不需要-go)
   - [方式三：手动模式（源码 + Go，自己编译）](#方式三手动模式源码--go自己编译)
   - [卸载](#卸载)
@@ -238,6 +239,7 @@ rbackup-cli 的终端用户界面（TUI），用于管理和执行多任务 rsyn
 | `--service` / `--no-service` | 配置并启用 `rbackup-web` 的 systemd 服务（默认**开启**） |
 | `--service-scope user\|system\|auto` | 单元作用域（默认 `auto`：`--system` → 系统级，否则用户级） |
 | `--service-extra-args ARGS` | 单元里 `rbackup-web` 的额外参数，例如 `"--web-trust-proxy"` |
+| `--service-auth MODE` | 服务认证模式（默认 `auto`），见下 |
 | `--service-no-start` | 只 enable 不启动服务 |
 
 安装布局：
@@ -258,6 +260,28 @@ rbackup-cli 的终端用户界面（TUI），用于管理和执行多任务 rsyn
 
 Windows（MSYS2 / Git Bash）下用户级安装到 `~/.local/bin`；`--system` 装到
 `%LOCALAPPDATA%/Programs/rbackup-ui`（无需管理员权限）。
+
+### 服务认证模式（--service-auth）
+
+unit 的 `ExecStart` 按认证模式写入 `--web-*` 参数（其余反代参数走 `--service-extra-args`）：
+
+| 模式 | 需要的文件（`~/.config/rbackup-ui/`） | 写入 unit 的参数 |
+|---|---|---|
+| `auto`（默认） | 按现有文件自动判断 | 见下方"自动规则" |
+| `token` | `web.token`（缺失会自动生成） | `--web-token-file` |
+| `password` | `web.passwd`（必须有） | `--web-password-hash-file` |
+| `password+totp` | `web.passwd`（必须有）；`web.totp` 可之后在 Web 安全页绑定 | `--web-password-hash-file` + `--web-2fa totp` + `--web-totp-secret-file` |
+| `token+password` | `web.passwd` + `web.token`（缺失自动生成） | 密码 + token 参数 |
+| `token+password+totp` | `web.passwd` + `web.token`，`web.totp` 可选 | 密码 + token + TOTP 参数 |
+| `none` | 无 | 无（仅 loopback；明确选它才生效，会有警告） |
+
+- `auto` 自动规则：有 `web.passwd` 加密码参数、有 `web.totp` 加 TOTP 参数、有 `web.token` 加 token 参数；
+  无密码且无 token 时自动生成 `web.token`。
+- 显式选择的模式记录在 `~/.config/rbackup-ui/service-auth`，之后重跑安装器会沿用（不会因残留文件改变模式）；
+  传 `--service-auth auto` 可清除记录、恢复自动探测。
+- 缺密码文件时安装器中止并提示生成命令：`rbackup-web --web-hash-password > ~/.config/rbackup-ui/web.passwd`。
+- 改完模式或凭据后需要 `systemctl daemon-reload && systemctl restart rbackup-web`（`--system` 用系统级命令，否则加 `--user`）。
+- systemd 不展开 `~`：手工改 unit 时路径必须写绝对路径。
 
 ### 方式二：git clone 模式（不需要 Go）
 

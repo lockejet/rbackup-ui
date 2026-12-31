@@ -33,6 +33,9 @@ case "${RBACKUP_SERVICE:-1}" in
 esac
 SERVICE_SCOPE="${RBACKUP_SERVICE_SCOPE:-auto}"          # auto / user / system
 SERVICE_EXTRA_ARGS="${RBACKUP_SERVICE_EXTRA_ARGS:-}"    # 追加到 ExecStart 的参数
+SERVICE_AUTH="${RBACKUP_SERVICE_AUTH:-auto}"            # auto / token / password / …（见 usage）
+SERVICE_AUTH_PROVIDED=0
+if [ -n "${RBACKUP_SERVICE_AUTH:-}" ]; then SERVICE_AUTH_PROVIDED=1; fi
 SERVICE_NO_START=0
 SYSTEMCTL_BIN="${SYSTEMCTL:-systemctl}"                 # 测试时可用 stub 覆盖
 SYSTEMD_SYSTEM_DIR="${RBACKUP_SYSTEMD_DIR:-/etc/systemd/system}"  # 测试可覆盖
@@ -83,13 +86,23 @@ rbackup-ui 安装器
                            单元装到哪个层级（默认 auto：--system → system，否则 user）
   --service-extra-args ARGS
                            追加到 ExecStart 的参数，如 "--web-trust-proxy"
+  --service-auth MODE      服务认证模式（默认 auto）
+                           可选: auto | token | password | password+totp |
+                                 token+password | token+password+totp | none
+                           auto  = 按配置目录里已有的凭据文件自动补齐参数（兼容旧行为）
+                           其余  = 只写所选模式的参数，不受残留文件影响；
+                                   缺密码文件会中止并提示生成；token 缺失会自动生成；
+                                   totp 模式自带 --web-2fa totp（secret 可稍后在 Web 安全页绑定）
+                           显式选择的模式记录在 <配置目录>/service-auth，重跑沿用；
+                           传 --service-auth auto 可清除记录、恢复自动探测
   --service-no-start       只写 unit + enable，不立即启动
-  # 服务默认监听 127.0.0.1:30031；若还没有任何登录凭据，会生成 web.token 并打印一次。
+  # 服务默认监听 127.0.0.1:30031；auto 模式下若还没有任何登录凭据，会生成 web.token 并打印一次。
 
 环境变量:
   GH_TOKEN / GITHUB_TOKEN   私有仓库下载用；公开仓库无需
   RBACKUP_REPO              等价于 --repo
   RBACKUP_SERVICE=0         等价于 --no-service（测试/特殊环境用）
+  RBACKUP_SERVICE_AUTH      等价于 --service-auth（显式值会持久化）
   NO_COLOR                  关闭彩色输出
 EOF
 }
@@ -119,6 +132,8 @@ while [ $# -gt 0 ]; do
         --service-scope=*)   SERVICE_SCOPE="${1#*=}" ;;
         --service-extra-args) SERVICE_EXTRA_ARGS="${2:?--service-extra-args 需要参数}"; shift ;;
         --service-extra-args=*) SERVICE_EXTRA_ARGS="${1#*=}" ;;
+        --service-auth)       SERVICE_AUTH="${2:?--service-auth 需要参数}"; SERVICE_AUTH_PROVIDED=1; shift ;;
+        --service-auth=*)     SERVICE_AUTH="${1#*=}"; SERVICE_AUTH_PROVIDED=1 ;;
         --service-no-start)  SERVICE_NO_START=1 ;;
         -h|--help)           usage; exit 0 ;;
         *)                   die "未知参数: $1（用 --help 查看用法）" ;;
@@ -126,10 +141,19 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+is_valid_service_auth() {
+    case "$1" in
+        auto|token|password|password+totp|token+password|token+password+totp|none) return 0 ;;
+        *) return 1 ;;
+    esac
+}
 case "$SERVICE_SCOPE" in
     auto|user|system) ;;
     *) die "无效的 --service-scope: $SERVICE_SCOPE（可选 user、system、auto）" ;;
 esac
+if ! is_valid_service_auth "$SERVICE_AUTH"; then
+    die "无效的 --service-auth: $SERVICE_AUTH（可选 auto、token、password、password+totp、token+password、token+password+totp、none）"
+fi
 
 # ---------- 平台探测 ----------
 case "$(uname -s)" in
@@ -414,16 +438,38 @@ svc_systemctl() {
     fi
 }
 
-# 没有现成登录凭据时生成 web.token（只打印一次），否则服务起来也没法登录
-prepare_service_credentials() {
-    [ "$OS" = "linux" ] || return 0
-    if [ -z "$CONFIGDIR" ]; then
-        warn "未能确定服务运行用户的配置目录，跳过凭据准备"
+# 显式选择的认证模式持久化在 <配置目录>/service-auth；未显式指定时沿用。
+resolve_service_auth() {
+    if [ "$SERVICE_AUTH_PROVIDED" -eq 0 ] && [ -n "$CONFIGDIR" ] && [ -f "$CONFIGDIR/service-auth" ]; then
+        local saved
+        saved="$(tr -d '[:space:]' < "$CONFIGDIR/service-auth" 2>/dev/null || true)"
+        if is_valid_service_auth "$saved"; then
+            SERVICE_AUTH="$saved"
+        else
+            warn "忽略无效的认证模式记录：$CONFIGDIR/service-auth（$saved）"
+        fi
+    fi
+}
+
+persist_service_auth() {
+    [ -n "$CONFIGDIR" ] || return 0
+    [ "$SERVICE_AUTH_PROVIDED" -eq 1 ] || return 0
+    if [ "$SERVICE_AUTH" = "auto" ]; then
+        rm -f "$CONFIGDIR/service-auth" 2>/dev/null || true
         return 0
     fi
-    if [ -f "$CONFIGDIR/web.passwd" ] || [ -f "$CONFIGDIR/web.token" ]; then
-        return 0
+    mkdir -p "$CONFIGDIR"
+    printf '%s\n' "$SERVICE_AUTH" > "$CONFIGDIR/service-auth"
+    chmod 600 "$CONFIGDIR/service-auth" 2>/dev/null || true
+    if [ -n "${CONFIG_OWNER:-}" ]; then
+        chown "$CONFIG_OWNER" "$CONFIGDIR/service-auth" 2>/dev/null || true
     fi
+}
+
+# 生成 web.token（只打印一次）；已有则跳过。
+ensure_token_file() {
+    [ -n "$CONFIGDIR" ] || return 0
+    [ -f "$CONFIGDIR/web.token" ] && return 0
     local token=""
     if command -v openssl >/dev/null 2>&1; then
         token="$(openssl rand -base64 32 2>/dev/null | tr -d '\n')"
@@ -446,12 +492,83 @@ prepare_service_credentials() {
     info "token 文件：$CONFIGDIR/web.token"
 }
 
+# 缺少密码文件时的提示（不自动生成，避免交互输入不可回显导致意外）。
+password_missing_msg() {
+    printf '认证模式 %s 需要密码文件：%s/web.passwd\n    请先生成：\n      %s/%s --web-hash-password > %s/web.passwd\n      chmod 600 %s/web.passwd\n    然后重新运行安装器（可加 --service-auth %s 保持该模式）。' \
+        "$1" "$CONFIGDIR" "$BINDIR" "$WEB_NAME" "$CONFIGDIR" "$CONFIGDIR" "$1"
+}
+
+# 按认证模式准备凭据（auto 保留旧行为：无密码/无 token 时生成 token）。
+prepare_service_credentials() {
+    [ "$OS" = "linux" ] || return 0
+    if [ -z "$CONFIGDIR" ]; then
+        if [ "$SERVICE_AUTH" != "auto" ]; then
+            die "服务认证模式 $SERVICE_AUTH 需要目标用户的配置目录；请用普通用户 + sudo 安装，不要用 sudo -i / su - 后直接运行"
+        fi
+        warn "未能确定服务运行用户的配置目录，跳过凭据准备"
+        return 0
+    fi
+    case "$SERVICE_AUTH" in
+        auto)
+            if [ -f "$CONFIGDIR/web.totp" ] && [ ! -f "$CONFIGDIR/web.passwd" ]; then
+                warn "检测到 web.totp 但没有 web.passwd：auto 模式会忽略 TOTP（TOTP 需要密码登录）"
+            fi
+            if [ ! -f "$CONFIGDIR/web.passwd" ] && [ ! -f "$CONFIGDIR/web.token" ]; then
+                ensure_token_file
+            fi
+            ;;
+        token)
+            ensure_token_file
+            ;;
+        password|password+totp)
+            if [ ! -f "$CONFIGDIR/web.passwd" ]; then
+                die "$(password_missing_msg "$SERVICE_AUTH")"
+            fi
+            ;;
+        token+password|token+password+totp)
+            if [ ! -f "$CONFIGDIR/web.passwd" ]; then
+                die "$(password_missing_msg "$SERVICE_AUTH")"
+            fi
+            ensure_token_file
+            ;;
+        none)
+            warn "已显式选择 --service-auth none：Web 无登录认证，仅适合本机 loopback 使用"
+            ;;
+    esac
+}
+
 service_auth_args() {
-    local args=""
-    [ -n "$CONFIGDIR" ] || { printf '%s' "$args"; return 0; }
-    if [ -f "$CONFIGDIR/web.passwd" ]; then args="$args --web-password-hash-file $CONFIGDIR/web.passwd"; fi
-    if [ -f "$CONFIGDIR/web.totp" ]; then args="$args --web-2fa totp --web-totp-secret-file $CONFIGDIR/web.totp"; fi
-    if [ -f "$CONFIGDIR/web.token" ]; then args="$args --web-token-file $CONFIGDIR/web.token"; fi
+    local args="" m="$SERVICE_AUTH"
+    [ -n "$CONFIGDIR" ] || { printf '%s' ""; return 0; }
+    if [ "$m" = "auto" ]; then
+        if [ -f "$CONFIGDIR/web.passwd" ]; then args="$args --web-password-hash-file $CONFIGDIR/web.passwd"; fi
+        if [ -f "$CONFIGDIR/web.totp" ] && [ -f "$CONFIGDIR/web.passwd" ]; then
+            args="$args --web-2fa totp --web-totp-secret-file $CONFIGDIR/web.totp"
+        fi
+        if [ -f "$CONFIGDIR/web.token" ]; then args="$args --web-token-file $CONFIGDIR/web.token"; fi
+        printf '%s' "$args"
+        return 0
+    fi
+    case "$m" in
+        password)
+            args="--web-password-hash-file $CONFIGDIR/web.passwd"
+            ;;
+        password+totp)
+            args="--web-password-hash-file $CONFIGDIR/web.passwd --web-2fa totp --web-totp-secret-file $CONFIGDIR/web.totp"
+            ;;
+        token)
+            args="--web-token-file $CONFIGDIR/web.token"
+            ;;
+        token+password)
+            args="--web-password-hash-file $CONFIGDIR/web.passwd --web-token-file $CONFIGDIR/web.token"
+            ;;
+        token+password+totp)
+            args="--web-password-hash-file $CONFIGDIR/web.passwd --web-2fa totp --web-totp-secret-file $CONFIGDIR/web.totp --web-token-file $CONFIGDIR/web.token"
+            ;;
+        none)
+            args=""
+            ;;
+    esac
     printf '%s' "$args"
 }
 
@@ -497,6 +614,7 @@ install_service() {
         return 0
     fi
     resolve_service_scope
+    resolve_service_auth
     local unit_dir unit_path tmp_unit
     unit_dir="$(service_unit_dir_for "$SERVICE_SCOPE")"
     unit_path="$unit_dir/rbackup-web.service"
@@ -539,6 +657,7 @@ install_service() {
     fi
     rm -f "$tmp_unit"
     ok "unit 已写入：$unit_path"
+    persist_service_auth
 
     if ! svc_systemctl daemon-reload; then
         warn "systemctl daemon-reload 失败，服务未启用"
@@ -766,7 +885,33 @@ if [ "$DO_DRY_RUN" -eq 1 ]; then
     fi
     if [ "$DO_SERVICE" -eq 1 ] && [ "$OS" = "linux" ]; then
         resolve_service_scope
+        resolve_service_auth
         info "[dry-run]   systemd: $(service_unit_dir_for "$SERVICE_SCOPE")/rbackup-web.service（enable --now）"
+        info "[dry-run]   认证模式: $SERVICE_AUTH"
+        if [ -z "$CONFIGDIR" ] && [ "$SERVICE_AUTH" != "auto" ]; then
+            warn "[dry-run] 未确定目标用户配置目录：$SERVICE_AUTH 模式实际安装会中止"
+        else
+            info "[dry-run]   认证参数:$(service_auth_args)"
+        fi
+        case "$SERVICE_AUTH" in
+            password|password+totp|token+password|token+password+totp)
+                if [ -n "$CONFIGDIR" ] && [ ! -f "$CONFIGDIR/web.passwd" ]; then
+                    warn "[dry-run] 缺少 $CONFIGDIR/web.passwd：实际安装会提示先生成密码哈希"
+                fi
+                ;;
+        esac
+        case "$SERVICE_AUTH" in
+            token|token+password|token+password+totp)
+                if [ -n "$CONFIGDIR" ] && [ ! -f "$CONFIGDIR/web.token" ]; then
+                    info "[dry-run] 将生成登录 token：$CONFIGDIR/web.token（只打印一次）"
+                fi
+                ;;
+            auto)
+                if [ -n "$CONFIGDIR" ] && [ ! -f "$CONFIGDIR/web.passwd" ] && [ ! -f "$CONFIGDIR/web.token" ]; then
+                    info "[dry-run] 将生成登录 token：$CONFIGDIR/web.token（只打印一次）"
+                fi
+                ;;
+        esac
     else
         info "[dry-run]   systemd: 跳过"
     fi
